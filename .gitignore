@@ -178,4 +178,4 @@ outputs/
 *.part
 /.history
 
-src/robotics/vision/debug)images
+src/robotics/vision/debug_images
