@@ -48,12 +48,10 @@ def get_detection(frame):
 def capture_detection(camera):
     """ 
     gets the image from the detector and runs get_detection
-    initially gets 5 frames to buffer things out
+    waits for a frame taken after the robot settles (see Camera.get_fresh_frame)
     """
-    # Buffer frames
-    for _ in range(5):
-        camera.get_frame()
-    frame = camera.get_frame()
+    # waits out the settle time after the last move, then takes a frame from after it
+    frame = camera.get_fresh_frame()
     detection = get_detection(frame)
     return frame, detection
 

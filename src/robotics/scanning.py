@@ -8,7 +8,7 @@ import time
 from lerobot.motors import Motor, MotorNormMode
 from lerobot.motors.feetech import FeetechMotorsBus, OperatingMode
 from lerobot.motors.motors_bus import MotorCalibration
-from camera.camera import Camera
+from camera.camera import Camera, SETTLE_SECONDS, FRAME_TIMEOUT
 from vision.object_detection import ObjectDetector
 
 # ------------------------------------------------------------
@@ -181,14 +181,14 @@ def get_detection(frame):
     }
 
 def capture_detection(camera):
-    for _ in range(5):
-        camera.get_frame()
+    # only take a frame from after the settle time, so it matches the pan readings around it
+    frame_after = time.time() + SETTLE_SECONDS
 
     pan_before = bus.read(
             "Present_Position",
             "shoulder_pan"
             )
-    frame = camera.get_frame()
+    frame = camera.get_frame(after=frame_after, timeout=SETTLE_SECONDS + FRAME_TIMEOUT)
     pan_after = bus.read(
             "Present_Position",
             "shoulder_pan"
