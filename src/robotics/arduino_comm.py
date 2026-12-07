@@ -13,6 +13,8 @@ MAX_DISTANCE_CM = 255
 MAX_TURN_DEGREES = 180
 MAX_PLAN_STEPS = 8
 MIN_REPLAN_SECONDS = 0.5
+HANDSHAKE_SECONDS = 6
+HANDSHAKE_RETRY_WAIT = 0.5
 
 
 class SentPacketType(IntEnum):
@@ -98,6 +100,22 @@ class ArduinoComm:
         if len(packet) != self.SENT_PACKET_SIZE:
             raise ValueError("packet must be exactly 2 bytes")
         self.arduino.write(packet)
+
+    # the board reboots when the port opens and calibrates its gyro, so keep asking until it answers
+    # returns True once the Arduino echoes the handshake byte
+    def Handshake(self, total_seconds=HANDSHAKE_SECONDS, code=0x67):
+        deadline = time.time() + total_seconds
+        while time.time() < deadline:
+            # bootloader noise or half packets would shift every later 2 byte read
+            self.arduino.reset_input_buffer()
+            self.SendPacket(SentPacketType.HANDSHAKE, [code])
+            packet_type, value = self.ReceivePacket(HANDSHAKE_RETRY_WAIT)
+            if packet_type == ReceivedPacketType.HANDSHAKE_RESPONSE and value == code:
+                # replies to earlier retries the board had buffered while booting
+                time.sleep(0.05)
+                self.arduino.reset_input_buffer()
+                return True
+        return False
 
     def ReceivePacket(self, wait_seconds=DEFAULT_WAIT):
         self.arduino.timeout = wait_seconds
@@ -272,8 +290,7 @@ if __name__ == "__main__":
 
     comm = ArduinoComm(BAUD_RATE, port)
     try:
-        comm.SendPacket(SentPacketType.HANDSHAKE, [0x67])
-        print(comm.ReceivePacket())
+        print("handshake", comm.Handshake())
 
         if len(sys.argv) > 2 and sys.argv[2] == "drive":
             moves = [comm.Forward, comm.Backward, comm.Left, comm.Right]

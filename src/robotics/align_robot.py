@@ -4,6 +4,7 @@
 # -----------------------
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
+from scanning import is_centered, OscillationLimitReached, MAX_OSCILLATIONS
 
 from camera.camera import Camera
 from vision.object_detection import ObjectDetector
@@ -66,10 +67,7 @@ def run_algorithm(camera, angle):
     comm = ArduinoComm(BAUD_RATE, PORT)
     try:
         # Arduino handshake
-        comm.SendPacket(0x00, [0x67])
-        response = comm.ReceivePacket()
-
-        if response[0] is None:
+        if not comm.Handshake():
             print("Error: Arduino did not respond to handshake.")
             return False
 
@@ -79,8 +77,15 @@ def run_algorithm(camera, angle):
         direction = 1 if angle > 0 else -1
         angle = abs(angle)
         MIN_ANGLE = 5
-    
+        MAX_ALIGN_STEPS = 15
+        oscillations = 0
+        steps = 0
+
         while not aligned:
+            steps += 1
+            if steps > MAX_ALIGN_STEPS:
+                print("Maximum alignment steps reached.")
+                break
             # ----------------------------
             # A. Move in desired direction
             # ----------------------------
@@ -103,25 +108,32 @@ def run_algorithm(camera, angle):
             # Object detected
             # Retrieve image center
             image_center = frame.shape[1]/2
-            # Retrieve bounding box coordinates
+            # Retrieve bounding box center column
             x1, y1, x2, y2 = detection["bbox"]
+            error = (x1 + x2) / 2 - image_center
+            print(f"Box center error: {error:.1f}px ({100 * error / frame.shape[1]:.1f}% of width)")
             # ---------------------------------------------
             # C. Object is detected, check if it's aligned
             # ---------------------------------------------
-            if x1 <= image_center <= x2:
+            if is_centered(detection["bbox"], image_center):
                 aligned = True
                 print("\nObject Aligned")
                 break
             # -------------------------------------------
             # D. Check for Overshoots
             # -------------------------------------------
-            # check overshoot turning right
-            if (direction > 0) and (x2 < image_center):
-                print("Overshoot detected. Reversing direction")
-                direction = -1
-            # check overshoot turning left
-            elif (direction < 0) and (x1 > image_center):
-                print("Overshoot detected. Reversing direction")
+            # turning right slides the object left in the image, so ending up
+            # left of center means we went too far (and the mirror for left)
+            overshot = (direction > 0 and error < 0) or (direction < 0 and error > 0)
+            if overshot:
+                direction = -direction
+                oscillations += 1
+                print(f"Overshoot detected. Reversing direction "
+                      f"(oscillation {oscillations}/{MAX_OSCILLATIONS})")
+                if oscillations >= MAX_OSCILLATIONS:
+                    raise OscillationLimitReached(
+                        f"Rover alignment reversed {oscillations} times without settling."
+                    )
             # -------------------------------------------
             # E. Reduce turning angle
             # -------------------------------------------

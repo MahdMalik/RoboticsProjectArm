@@ -79,9 +79,7 @@ def run_algorithm(camera):
     try:
         
         # Arduino Handshake
-        comm.SendPacket(0x00, [0x67])
-        response = comm.ReceivePacket()
-        if response[0] is None:
+        if not comm.Handshake():
             print("Error: Arduino did not respond to handshake.")
             return False
         print("handshake accepted")

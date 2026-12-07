@@ -38,8 +38,23 @@ TIMEOUT = 3.0
 detector = ObjectDetector("src/robotics/models/weights.pt")
 
 # Centering configuration
-CENTER_TOLERANCE = 30 #pixels from image center
-MAX_CENTERING_STEPS = 5 #prevents endless loops
+CENTER_TOLERANCE_PERCENT = 5.0 #% of frame width the box's center column may be from the image's center column, each side
+MAX_CENTERING_STEPS = 15 #prevents endless loops
+MAX_OSCILLATIONS = 5 #direction reversals allowed before giving up
+
+
+class OscillationLimitReached(Exception):
+    """Raised when centering or alignment keeps overshooting back and forth."""
+
+
+def is_centered(bbox, image_center, tolerance_percent=CENTER_TOLERANCE_PERCENT):
+    """True when the bounding box's center column is within tolerance_percent of the
+    frame width from the image center column, so it works at any camera resolution."""
+    x1, y1, x2, y2 = bbox
+    center_x = (x1 + x2) / 2
+    frame_width = image_center * 2
+    tolerance_px = frame_width * tolerance_percent / 100
+    return abs(center_x - image_center) <= tolerance_px
 
 
 # ------------------------------------------------------------
@@ -315,6 +330,7 @@ def centering(camera, detection, image_center,
 
     lost_steps = 0
     centering_steps = 0
+    oscillations = 0
 
     # Use the ORIGINAL detection as the starting position
     x1, y1, x2, y2 = detection["bbox"]
@@ -345,10 +361,10 @@ def centering(camera, detection, image_center,
             lost_steps = 0
 
             # ------------------------------------------------
-            # b. Check if image midpoint intersects bounding box
+            # b. Check if the box's center column is near the image center column
             # ------------------------------------------------
 
-            if x1 <= image_center <= x2:
+            if is_centered(detection["bbox"], image_center):
 
                 centered = True
 
@@ -375,10 +391,18 @@ def centering(camera, detection, image_center,
                     PAN_MIN_INCREMENT
                 )
 
+                oscillations += 1
+
                 print(
                     f"Overshoot detected! "
-                    f"New increment: {increment:.1f}°"
+                    f"New increment: {increment:.1f}° | "
+                    f"Oscillation {oscillations}/{MAX_OSCILLATIONS}"
                 )
+
+                if oscillations >= MAX_OSCILLATIONS:
+                    raise OscillationLimitReached(
+                        f"Arm centering reversed {oscillations} times without settling."
+                    )
 
             else:
 
@@ -416,11 +440,18 @@ def centering(camera, detection, image_center,
                 )
 
                 lost_steps = 0
+                oscillations += 1
 
                 print(
                     f"Reversing direction. "
-                    f"New increment: {increment:.1f}°"
+                    f"New increment: {increment:.1f}° | "
+                    f"Oscillation {oscillations}/{MAX_OSCILLATIONS}"
                 )
+
+                if oscillations >= MAX_OSCILLATIONS:
+                    raise OscillationLimitReached(
+                        f"Arm centering reversed {oscillations} times without settling."
+                    )
 
         # ----------------------------------------------------
         # e. Calculate next shoulder pan position

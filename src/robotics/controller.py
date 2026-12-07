@@ -106,6 +106,10 @@ def main():
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
 
+    except scanning.OscillationLimitReached as e:
+        # keeps overshooting back and forth, stop everything instead of looping forever
+        print(f"\nSTOPPING: {e}")
+
     finally:
 
         if camera is not None:
