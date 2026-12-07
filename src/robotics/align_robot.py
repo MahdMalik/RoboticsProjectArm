@@ -4,15 +4,26 @@
 # -----------------------
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
+import scanning
 from scanning import is_centered, OscillationLimitReached, MAX_OSCILLATIONS
 
 from camera.camera import Camera
-from vision.object_detection import ObjectDetector
 
 # -----------------------------------------------
 # CONFIGURATION
 # -----------------------------------------------
-detector = ObjectDetector("src/robotics/models/weights.pt")
+# one shared YOLO model, loading it once per module was 3x the memory and warmup
+detector = scanning.detector
+
+# horizontal field of view of the camera in degrees, used to turn a pixel offset into a turn angle.
+# 60 is a guess for a typical USB webcam, set it from the camera's spec sheet
+CAMERA_HFOV_DEG = 60.0
+MIN_ANGLE = 5
+
+
+def pixel_offset_to_degrees(error_px, frame_width):
+    """Turn angle for an object error_px right (+) or left (-) of the image center."""
+    return error_px / frame_width * CAMERA_HFOV_DEG
 
 # -----------------------------------------------
 # HELPER FUNCTIONS
@@ -59,22 +70,29 @@ def capture_detection(camera):
 # MAIN ALIGNMENT ALGORITHM
 # --------------------------------------------------------
 
-def run_algorithm(camera, angle):
+def run_algorithm(camera, angle, comm=None):
+    """
+    Turn the rover until the object is centered. angle > 0 turns right first.
+    Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
+    """
     aligned = False
 
-    comm = ArduinoComm(BAUD_RATE, PORT)
+    own_comm = comm is None
+    if own_comm:
+        comm = ArduinoComm(BAUD_RATE, PORT)
     try:
-        # Arduino handshake
-        if not comm.Handshake():
-            print("Error: Arduino did not respond to handshake.")
-            return False
+        if own_comm:
+            # Arduino handshake
+            if not comm.Handshake():
+                print("Error: Arduino did not respond to handshake.")
+                return False
 
-        print("Arduino connected.")
+            print("Arduino connected.")
 
         # preserve initial turning direction
         direction = 1 if angle > 0 else -1
-        angle = abs(angle)
-        MIN_ANGLE = 5
+        # turns under MIN_ANGLE barely move the rover, so start at least there
+        angle = max(abs(angle), MIN_ANGLE)
         MAX_ALIGN_STEPS = 15
         oscillations = 0
         steps = 0
@@ -141,5 +159,6 @@ def run_algorithm(camera, angle):
     # -------------
     finally:
         comm.Stop()
-        comm.Cleanup()
+        if own_comm:
+            comm.Cleanup()
     return aligned
