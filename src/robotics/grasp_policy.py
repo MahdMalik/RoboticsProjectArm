@@ -3,6 +3,8 @@
 # Small imitation-learning model: bounding box (+ optional starting joints) -> final grasp joints.
 # Train it with train_grasp.py, use it with GraspPolicy.load(...).predict(...)
 # -----------------------
+import math
+
 import torch
 from torch import nn
 
@@ -34,6 +36,17 @@ def bbox_features(bbox, image_width, image_height):
     ]
 
 
+def angle_features(angle):
+    """
+    Cube rotation (degrees, [-45, 45)) as sin/cos of 4x the angle, so -45 and +45 (the same
+    cube pose) land on the same point. Unknown angle is (0, 0), the middle, meaning "no idea".
+    """
+    if angle is None:
+        return [0.0, 0.0]
+    radians = math.radians(4 * angle)
+    return [math.sin(radians), math.cos(radians)]
+
+
 class GraspMLP(nn.Module):
     def __init__(self, n_inputs, n_outputs, hidden, dropout):
         super().__init__()
@@ -58,10 +71,13 @@ class GraspPolicy:
         self.device = device if device is not None else pick_device("grasp")
         self.config = checkpoint["config"]
         self.use_joint_inputs = checkpoint["use_joint_inputs"]
+        self.use_angle = checkpoint.get("use_angle", False)
         self.image_size = checkpoint["image_size"]
         # top-down grasps keep some joints at one value, those are stored, not predicted
         self.predicted_joints = checkpoint.get("predicted_joints", JOINTS)
         self.fixed_joints = checkpoint.get("fixed_joints", {})
+        # joint -> [min, max] seen in the demos (None for models saved before this was added)
+        self.joint_ranges = checkpoint.get("joint_ranges")
 
         self.model = GraspMLP(
             checkpoint["n_inputs"], len(self.predicted_joints),
@@ -81,19 +97,28 @@ class GraspPolicy:
         checkpoint = torch.load(path, map_location="cpu", weights_only=False)
         return cls(checkpoint, device)
 
-    def predict(self, bbox, frame_shape=None, current_joints=None):
+    def predict(self, bbox, frame_shape=None, current_joints=None, frame=None, cube_angle=None):
         """
         bbox: (x1, y1, x2, y2) in pixels
-        frame_shape: frame.shape, defaults to the image size used in training
+        frame_shape: frame.shape, defaults to the image size used in training (taken from frame if given)
         current_joints: dict of joint -> degrees, only needed if the model was trained with them
+        frame / cube_angle: for models trained with the cube angle, pass the camera frame (the angle
+            is measured from it) or an angle you already measured
         returns: dict of joint -> predicted final position in degrees
         """
+        if frame_shape is None and frame is not None:
+            frame_shape = frame.shape
         if frame_shape is not None:
             height, width = frame_shape[0], frame_shape[1]
         else:
             width, height = self.image_size
 
         features = bbox_features(bbox, width, height)
+        if self.use_angle:
+            if cube_angle is None and frame is not None:
+                from vision.cube_angle import cube_angle as measure_angle
+                cube_angle = measure_angle(frame, bbox)
+            features += angle_features(cube_angle)
         if self.use_joint_inputs:
             if current_joints is None:
                 raise ValueError("this model was trained with joint inputs, pass current_joints")

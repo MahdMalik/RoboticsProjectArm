@@ -56,7 +56,8 @@ JOINT_KEYS = {
 }
 
 STEP_SIZE = 2.0
-detector = ObjectDetector("src/robotics/models/weights.pt")
+# share scanning's YOLO model instead of loading a second copy
+detector = scanning.detector
 
 # get_key
 def get_key():

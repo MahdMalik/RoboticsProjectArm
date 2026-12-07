@@ -3,6 +3,8 @@ from pathlib import Path
 from datetime import datetime
 import cv2
 
+from vision.cube_angle import cube_angle, angle_to_csv
+
 # ------------------------
 # Directory configuration
 # ------------------------
@@ -12,6 +14,27 @@ IMAGE_DIR = DATA_DIR / "images"
 CSV_FILE = DATA_DIR / "grasps.csv"
 # Create directories if they don't exist
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+
+def upgrade_csv_header(fieldnames):
+    """
+    If grasps.csv was written with older columns, rewrite it with the new ones so appended
+    rows line up. Old rows get empty cells for the new columns (training fills cube_angle in).
+    """
+    if not (CSV_FILE.exists() and CSV_FILE.stat().st_size > 0):
+        return
+    with open(CSV_FILE, newline="") as file:
+        reader = csv.DictReader(file)
+        old_fields = reader.fieldnames
+        rows = list(reader)
+    if old_fields == fieldnames:
+        return
+    merged = list(fieldnames) + [f for f in old_fields if f not in fieldnames]
+    with open(CSV_FILE, "w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=merged, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Upgraded {CSV_FILE.name} columns: added {[f for f in fieldnames if f not in old_fields]}")
+
 
 def store_sample(image, bbox, original_positions, joint_positions, success):
     """
@@ -37,6 +60,7 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
         "bbox_y1",
         "bbox_x2",
         "bbox_y2",
+        "cube_angle",
         *[f"original_{joint}" for joint in original_positions.keys()],
         *joint_positions.keys(),
         "success"
@@ -49,17 +73,26 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
         "bbox_y1": bbox[1],
         "bbox_x2": bbox[2],
         "bbox_y2": bbox[3],
+        # rotation of the cube in the image, YOLO's box can't show it (see vision/cube_angle.py)
+        "cube_angle": angle_to_csv(cube_angle(image, bbox)),
         **{
             f"original_{joint}": position for joint, position in original_positions.items()},
         **joint_positions,
         "success": success
     }
 
+    upgrade_csv_header(fieldnames)
+
     # Append to CSV, creating it if necessary
     file_exists = CSV_FILE.exists() and CSV_FILE.stat().st_size > 0
 
+    if file_exists:
+        # keep the file's own column order (it may have extra columns)
+        with open(CSV_FILE, newline="") as file:
+            fieldnames = next(csv.reader(file))
+
     with open(CSV_FILE, "a", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer = csv.DictWriter(file, fieldnames=fieldnames, restval="")
 
         if not file_exists:
             writer.writeheader()
