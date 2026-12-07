@@ -6,6 +6,7 @@ import scanning
 import align_robot
 import approach
 
+from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
 
 BASE_CONFIGURATION = {
@@ -21,6 +22,7 @@ BASE_CONFIGURATION = {
 def main():
 
     camera = None
+    comm = None
     connected = False
 
     try:
@@ -57,6 +59,13 @@ def main():
         )
 
         print(f"Original shoulder pan: {original_pan:.2f}°")
+
+        # one rover connection for the whole run, opening the port reboots the Arduino
+        comm = ArduinoComm(BAUD_RATE, PORT)
+        if not comm.Handshake():
+            print("Error: Arduino did not respond to handshake.")
+            return
+        print("Arduino connected.")
         scanned = False
         aligned = False
         in_range = False
@@ -82,7 +91,7 @@ def main():
             # ------------------------------------------------
 
             if abs(centered_pan) >= 1:
-                aligned = align_robot.run_algorithm(camera,centered_pan)
+                aligned = align_robot.run_algorithm(camera, centered_pan, comm)
             else:
                 aligned = True
             if aligned:
@@ -95,7 +104,7 @@ def main():
             # ----------------
             # 4. Approach
             # ----------------
-            in_range = approach.run_algorithm(camera)
+            in_range = approach.run_algorithm(camera, comm)
             if in_range:
                 print("\nAPPROACH SUCCESSFUL")
             else:
@@ -114,6 +123,9 @@ def main():
 
         if camera is not None:
             camera.release()
+        if comm is not None:
+            comm.Stop()
+            comm.Cleanup()
         #disconnect hardware
         if connected:
         # Disable torque

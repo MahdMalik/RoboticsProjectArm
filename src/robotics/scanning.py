@@ -38,7 +38,7 @@ TIMEOUT = 3.0
 detector = ObjectDetector("src/robotics/models/weights.pt")
 
 # Centering configuration
-CENTER_TOLERANCE_PERCENT = 5.0 #% of frame width the box's center column may be from the image's center column, each side
+CENTER_TOLERANCE_PERCENT = 4.0 #% of frame width the box's center column may be from the image's center column, each side
 MAX_CENTERING_STEPS = 15 #prevents endless loops
 MAX_OSCILLATIONS = 5 #direction reversals allowed before giving up
 
@@ -253,9 +253,7 @@ def scanning(camera):
 
         # Run YOLO
         frame, detection, current_pan = capture_detection(camera)
-        
-        time.sleep(0.5)
-        
+
         if detection is not None:
 
             found = True
