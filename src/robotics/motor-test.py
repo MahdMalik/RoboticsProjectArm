@@ -32,29 +32,37 @@ MOTORS = [
 
 # Required joint configurations (degrees, gripper 0-100)
 POSITIONS = [
-    {   # Position 0
+    { #overhead positioning
         "shoulder_pan": 0.0,
-        "shoulder_lift": -30.0,
-        "elbow_flex": 30.0,
-        "wrist_flex": 70.0,
-        "wrist_roll": 0.0,
-        "gripper": 0.0,
-    },
-    {   # Position 1
-        "shoulder_pan": 45.0,
-        "shoulder_lift": -20.0,
-        "elbow_flex": 30.0,
+        "shoulder_lift": 20.0,
+        "elbow_flex": 15.0,
         "wrist_flex": 60.0,
-        "wrist_roll": -30.0,
+        "wrist_roll": 10.0,
+        "gripper": 95,
+    },
+    { #standoff pose
+        "shoulder_pan": 0.0,
+        "shoulder_lift": 45.0,
+        "elbow_flex": -5.0,
+        "wrist_flex": 60.0,
+        "wrist_roll": 10.0,
+        "gripper": 95,
+    },
+    { #grasping
+        "shoulder_pan": 0.0,
+        "shoulder_lift": 45.0,
+        "elbow_flex": -5.0,
+        "wrist_flex": 60.0,
+        "wrist_roll": 10.0,
         "gripper": 50.0,
     },
-    {   # Position 2
-        "shoulder_pan": -45.0,
-        "shoulder_lift": -10.0,
-        "elbow_flex": 0.0,
-        "wrist_flex": -30.0,
-        "wrist_roll": 30.0,
-        "gripper": 30.0,
+    { #return to base configuration
+        "shoulder_pan": 0.0,
+        "shoulder_lift": -100.0,
+        "elbow_flex": 115.0,
+        "wrist_flex": 40.0,
+        "wrist_roll": 10.0,
+        "gripper": 50.0,
     },
 ]
 
@@ -127,7 +135,6 @@ def move_smooth_and_time(target, duration=MOVE_DURATION, steps=MOVE_STEPS):
 
         if elapsed > duration + TIMEOUT:
             return elapsed, current, False
-
         time.sleep(POLL_DELAY)
 
 
@@ -160,15 +167,49 @@ def wait_for_next(last_command_time):
             return False
 
 
+def grip_object(target_position, load_threshold, step=2, delay=0.05):
+    """
+    Gradually close the gripper until sufficient resistance is detected.
+
+    target_position: Maximum closing position
+    load_threshold: Load at which object contact is detected
+    step: Position increment per iteration
+    delay: Time between commands
+    """
+
+    current = read_positions()["gripper"]
+
+    while current > target_position:
+
+        next_position = min(current - step, target_position)
+
+        bus.write("Goal_Position", "gripper", next_position)
+
+        time.sleep(delay)
+
+        current = read_positions()["gripper"]
+        load = bus.read("Present_Load", "gripper")
+
+        print(f"Position: {current:.2f} | Load: {load}")
+
+        if load >= load_threshold:
+            print("Object contact detected!")
+            return current, True
+
+    print("Maximum closing position reached.")
+    return current, False
+
+
 # ------------------------------------------------------------
 # Main
 # ------------------------------------------------------------
 if len(sys.argv) > 1 and sys.argv[1] in ("timed", "keys"):
     MODE = sys.argv[1]
-
+print('successfully took in arguments')
 bus.connect()
+print('successfully connected bus')
 bus.calibration = load_calibration(CALIBRATION_FILE)
-
+print('loaded calibration file')
 try:
     for m in MOTORS:
         bus.write("Operating_Mode", m, OperatingMode.POSITION.value)

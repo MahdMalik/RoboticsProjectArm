@@ -1,0 +1,541 @@
+# ------------------------
+# scanning.py
+# Author: Stephen Belcher
+# ------------------------
+import json
+import time
+
+from lerobot.motors import Motor, MotorNormMode
+from lerobot.motors.feetech import FeetechMotorsBus, OperatingMode
+from lerobot.motors.motors_bus import MotorCalibration
+from camera.camera import Camera
+from vision.object_detection import ObjectDetector
+
+# ------------------------------------------------------------
+# Configuration
+# ------------------------------------------------------------
+
+PORT = "/dev/ttyACM0"
+CALIBRATION_FILE = "include/robot-config.json"
+CAMERA_INDEX = 0
+
+# Scanning configuration
+WRIST_SCANNING_POSITION = 25.0  # Alpha (degrees)
+
+PAN_INCREMENT = 15.0             # Degrees per scanning step
+PAN_MIN_INCREMENT = 1.0
+PAN_MIN = -75.0                 # Left scanning limit
+PAN_MAX = 75.0                  # Right scanning limit
+
+MOVE_DURATION = 0.3             # Seconds per movement
+MOVE_STEPS = 20                 # Interpolation steps
+POLL_DELAY = 0.0
+
+TOLERANCE = 2.0
+TIMEOUT = 3.0
+
+# Peripherals
+detector = ObjectDetector("src/robotics/models/weights.pt")
+
+# Centering configuration
+CENTER_TOLERANCE = 30 #pixels from image center
+MAX_CENTERING_STEPS = 5 #prevents endless loops
+
+
+# ------------------------------------------------------------
+# Motor configuration
+# ------------------------------------------------------------
+
+MOTORS = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+]
+
+bus = FeetechMotorsBus(
+    port=PORT,
+    motors={
+        "shoulder_pan": Motor(1, "sts3215", MotorNormMode.DEGREES),
+        "shoulder_lift": Motor(2, "sts3215", MotorNormMode.DEGREES),
+        "elbow_flex": Motor(3, "sts3215", MotorNormMode.DEGREES),
+        "wrist_flex": Motor(4, "sts3215", MotorNormMode.DEGREES),
+        "wrist_roll": Motor(5, "sts3215", MotorNormMode.DEGREES),
+        "gripper": Motor(6, "sts3215", MotorNormMode.RANGE_0_100),
+    },
+)
+
+# ------------------------------------------------------------
+# Helper functions
+# ------------------------------------------------------------
+
+def load_calibration(path):
+    with open(path, "r") as f:
+        data = json.load(f)
+    return {
+        name: MotorCalibration(
+            id=v["id"],
+            drive_mode=v["drive_mode"],
+            homing_offset=v["homing_offset"],
+            range_min=v["range_min"],
+            range_max=v["range_max"],
+        )
+        for name, v in data.items()
+    }
+
+def read_positions():
+    return {m: bus.read("Present_Position", m) for m in MOTORS}
+
+def move_smooth(target, duration=MOVE_DURATION, steps=MOVE_STEPS):
+    """
+    Smoothly interpolate all joints from their current positions
+    to the target positions.
+    """
+
+    starts = read_positions()
+
+    for i in range(steps + 1):
+        t = i / steps
+        eased = t * t * (3 - 2 * t)
+
+        for m in target:
+            position = starts[m] + (target[m] - starts[m]) * eased
+            bus.write("Goal_Position", m, position)
+
+        time.sleep(duration / steps)
+
+    # Wait for the motors to reach their targets
+    start_time = time.perf_counter()
+
+    while True:
+        current = read_positions()
+
+        reached = all(
+            abs(current[m] - target[m]) <= TOLERANCE
+            for m in target
+        )
+
+        if reached:
+            return True
+
+        if time.perf_counter() - start_time > TIMEOUT:
+            print("WARNING: Movement timed out.")
+            return False
+
+        time.sleep(POLL_DELAY)
+        
+
+def get_detection(frame):
+
+    """
+    Run YOLO and return the detected bounding box and
+    horizontal center.
+
+    Expected detector output:
+        {
+            "bbox": (x1, y1, x2, y2),
+            "confidence": ...,
+            "class_id": ...
+        }
+
+    Returns None if no object is detected.
+    """
+
+    detections = detector.detect(frame)
+
+    if not detections:
+        return None
+
+    if isinstance(detections, list):
+        detection = max(detections, key=lambda d: d["confidence"])
+    else:
+        detection = detections
+    
+    x1, y1, x2, y2 = detection["bbox"]
+
+    center_x = (x1 + x2) / 2
+    #print("in get_detection")
+    #print(detection["class_id"])
+    return {
+        "bbox": (x1, y1, x2, y2),
+        "center_x": center_x,
+        "confidence": detection["confidence"],
+        "class_id" : detection["class_id"]
+    }
+
+def capture_detection(camera):
+    for _ in range(5):
+        camera.get_frame()
+
+    pan_before = bus.read(
+            "Present_Position",
+            "shoulder_pan"
+            )
+    frame = camera.get_frame()
+    pan_after = bus.read(
+            "Present_Position",
+            "shoulder_pan"
+            )
+    current_pan = (pan_before + pan_after) / 2
+    detection = get_detection(frame)
+
+    print(
+    f"Captured image | "
+    f"Pan before: {pan_before:.2f}° | "
+    f"Pan after: {pan_after:.2f}°"
+    )
+
+    return frame, detection, current_pan
+
+
+
+def opposite_direction(direction):
+    return "LEFT" if direction == "RIGHT" else "RIGHT"
+
+
+
+def direction_from_position(center_x, image_center):
+    if center_x < image_center:
+        return "LEFT"
+    return "RIGHT"
+
+# ------------------------------------------------------------
+# Scanning algorithm
+# ------------------------------------------------------------
+
+def scanning(camera):
+    
+    print("\nStarting scanning algorithm...")
+
+    direction = "RIGHT"
+    increment = PAN_INCREMENT
+
+    current_pan = bus.read("Present_Position", "shoulder_pan")
+
+    last_move_direction = direction
+
+    found = False
+
+    # --------------------------------------------------------
+    # 1. Move wrist to scanning configuration
+    # --------------------------------------------------------
+
+    print("Moving wrist to scanning position...")
+
+    move_smooth({
+        "wrist_flex": WRIST_SCANNING_POSITION
+    })
+
+    print("Wrist reached scanning position.")
+
+    # --------------------------------------------------------
+    # 2. Scanning loop
+    # --------------------------------------------------------
+
+    while not found:
+
+        # Run YOLO
+        frame, detection, current_pan = capture_detection(camera)
+        
+        time.sleep(0.5)
+        
+        if detection is not None:
+
+            found = True
+
+            print("\nOBJECT DETECTED!")
+
+            print(f"Bounding box: {detection['bbox']}")
+            print(f"Object center: {detection['center_x']:.1f}")
+            print(f"Shoulder Pan: {current_pan}")
+
+            # Retrieve image center
+            image_center = frame.shape[1] / 2
+
+            return detection, image_center, current_pan, last_move_direction
+        # Determine next pan position
+        if direction == "RIGHT":
+
+            next_pan = min(
+                current_pan + increment,
+                PAN_MAX
+            )
+
+        else:
+
+            next_pan = max(
+                current_pan - increment,
+                PAN_MIN
+            )
+
+        # Remember direction of the actual movement
+        last_move_direction = direction
+
+        # Move shoulder pan
+        success = move_smooth({
+            "shoulder_pan": next_pan
+        })
+
+        if not success:
+            print("ERROR: Shoulder pan failed to reach target.")
+            continue
+
+
+        # Flip direction at limits
+        if next_pan >= PAN_MAX:
+            direction = "LEFT"
+
+        elif next_pan <= PAN_MIN:
+            direction = "RIGHT"
+
+        print(
+            f"Scanning | Pan: {current_pan:.1f}° | "
+            f"Direction: {direction}"
+        )
+
+    return None, None, current_pan, direction
+# ------------------------------------------------------------
+# CENTERING
+# ------------------------------------------------------------
+
+def centering(camera, detection, image_center,
+              current_pan, previous_direction):
+
+    print("\nStarting centering algorithm...")
+
+    centered = False
+    found = True
+
+    increment = PAN_INCREMENT
+
+    # Maximum consecutive missed detections
+    MAX_LOST_STEPS = 5
+
+    lost_steps = 0
+    centering_steps = 0
+
+    # Use the ORIGINAL detection as the starting position
+    x1, y1, x2, y2 = detection["bbox"]
+
+    previous_center = (x1 + x2) / 2
+
+    while not centered:
+
+        # ----------------------------------------------------
+        # a. Retrieve current detection
+        # ----------------------------------------------------
+
+        if detection is not None:
+
+            x1, y1, x2, y2 = detection["bbox"]
+
+            current_center = (x1 + x2) / 2
+
+            error = current_center - image_center
+
+            print(
+                f"Bounding box: [{x1:.1f}, {x2:.1f}] | "
+                f"Image center: {image_center:.1f} | "
+                f"Error: {error:.1f}px"
+            )
+
+            # Reset lost counter when object is detected
+            lost_steps = 0
+
+            # ------------------------------------------------
+            # b. Check if image midpoint intersects bounding box
+            # ------------------------------------------------
+
+            if x1 <= image_center <= x2:
+
+                centered = True
+
+                print("\nOBJECT CENTERED!")
+
+                return found, centered, current_pan
+
+            # ------------------------------------------------
+            # c. Check whether object crossed image center
+            # ------------------------------------------------
+
+            previous_error = previous_center - image_center
+
+            crossed_center = previous_error * error < 0
+
+            if crossed_center:
+
+                previous_direction = opposite_direction(
+                    previous_direction
+                )
+
+                increment = max(
+                    increment / 2,
+                    PAN_MIN_INCREMENT
+                )
+
+                print(
+                    f"Overshoot detected! "
+                    f"New increment: {increment:.1f}°"
+                )
+
+            else:
+
+                previous_direction = direction_from_position(
+                    current_center,
+                    image_center
+                )
+
+            previous_center = current_center
+
+        # ----------------------------------------------------
+        # d. Handle lost detection
+        # ----------------------------------------------------
+
+        else:
+
+            lost_steps += 1
+
+            print(
+                f"Object not detected. "
+                f"Lost attempt: {lost_steps}/{MAX_LOST_STEPS}"
+            )
+
+            if lost_steps >= MAX_LOST_STEPS:
+
+                print("\nAssuming overshoot occurred!")
+
+                previous_direction = opposite_direction(
+                    previous_direction
+                )
+
+                increment = max(
+                    increment / 2,
+                    PAN_MIN_INCREMENT
+                )
+
+                lost_steps = 0
+
+                print(
+                    f"Reversing direction. "
+                    f"New increment: {increment:.1f}°"
+                )
+
+        # ----------------------------------------------------
+        # e. Calculate next shoulder pan position
+        # ----------------------------------------------------
+
+        if previous_direction == "RIGHT":
+
+            next_pan = min(
+                current_pan + increment,
+                PAN_MAX + 15 # a little bit of extra room
+            )
+
+        else:
+
+            next_pan = max(
+                current_pan - increment,
+                PAN_MIN + 15 #gives it a little bit of room
+            )
+
+        # ----------------------------------------------------
+        # f. Rotate shoulder pan
+        # ----------------------------------------------------
+
+        if next_pan == current_pan:
+
+            print("Reached pan limit during centering.")
+
+            found = False
+            return found, centered, current_pan
+
+        move_smooth({
+            "shoulder_pan": next_pan
+        })
+
+        current_pan = next_pan
+
+        # ----------------------------------------------------
+        # g. Capture next detection
+        # ----------------------------------------------------
+
+        frame, detection, current_pan = capture_detection(camera)
+
+        centering_steps += 1
+
+        print(
+            f"Centering step {centering_steps} | "
+            f"Pan: {current_pan:.1f}° | "
+            f"Direction: {previous_direction}"
+        )
+
+        # ----------------------------------------------------
+        # h. Maximum centering attempts (safety limit)
+        # ----------------------------------------------------
+
+        if centering_steps >= MAX_CENTERING_STEPS:
+
+            print("\nMaximum centering steps reached.")
+
+            found = False
+            return found, centered, current_pan
+
+    return found, centered, current_pan
+
+# ------------------------------------------------------------
+# MAIN SCANNING / CENTERING CONTROL
+# ------------------------------------------------------------
+
+def run_algorithm(camera, original_pan):
+
+    found = False
+    centered = False
+
+    centered_pan = None
+
+    while not centered:
+
+        # ----------------------------------------------------
+        # SCANNING
+        # ----------------------------------------------------
+
+        if not found:
+
+            detection, image_center, current_pan, direction = scanning(camera)
+
+            if detection is None:
+                continue
+
+            found = True
+
+        # ----------------------------------------------------
+        # CENTERING
+        # ----------------------------------------------------
+
+        found, centered, current_pan = centering(
+            camera,
+            detection,
+            image_center,
+            current_pan,
+            direction
+        )
+
+        if centered:
+
+            centered_pan = current_pan
+
+            print(
+                f"\nObject centered at shoulder pan: "
+                f"{centered_pan:.2f}°"
+            )
+
+        else:
+
+            print("\nReturning to scanning...")
+
+    return centered_pan
+
+
+
