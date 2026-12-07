@@ -1,0 +1,135 @@
+# -----------------------
+# align_robot.py
+# author: Stephen Belcher
+# -----------------------
+
+from arduino_comm import ArduinoComm, BAUD_RATE, PORT
+
+from camera.camera import Camera
+from vision.object_detection import ObjectDetector
+
+# -----------------------------------------------
+# CONFIGURATION
+# -----------------------------------------------
+detector = ObjectDetector("src/robotics/models/weights.pt")
+
+# -----------------------------------------------
+# HELPER FUNCTIONS
+# -----------------------------------------------
+def get_detection(frame):
+    """
+    Run YOLO and return the detected bounding box and horizontal center
+    Expected detector output:
+    {
+        "bbox": (x1, y1, x2, y2)
+        "confidence": ...,
+        "class_id": ...
+    }
+    Returns None if no objected is detected
+    """
+    detections = detector.detect(frame)
+    if not detections:
+        return None
+    if isinstance(detections, list):
+        detection = max(detections, key = lambda d: d["confidence"])
+    else:
+        detection = detections
+
+    x1, y1, x2, y2 = detection["bbox"]
+    center_x = (x1 + x2) / 2
+    return {
+            "bbox": (x1, y1, x2, y2),
+            "center_x": center_x,
+            "confidence": detection["confidence"],
+            "class_id": detection["class_id"]
+            }
+
+def capture_detection(camera):
+    """ 
+    gets the image from the detector and runs get_detection
+    initially gets 5 frames to buffer things out
+    """
+    # Buffer frames
+    for _ in range(5):
+        camera.get_frame()
+    frame = camera.get_frame()
+    detection = get_detection(frame)
+    return frame, detection
+
+# --------------------------------------------------------
+# MAIN ALIGNMENT ALGORITHM
+# --------------------------------------------------------
+
+def run_algorithm(camera, angle):
+    aligned = False
+
+    comm = ArduinoComm(BAUD_RATE, PORT)
+    try:
+        # Arduino handshake
+        comm.SendPacket(0x00, [0x67])
+        response = comm.ReceivePacket()
+
+        if response[0] is None:
+            print("Error: Arduino did not respond to handshake.")
+            return False
+
+        print("Arduino connected.")
+
+        # preserve initial turning direction
+        direction = 1 if angle > 0 else -1
+        angle = abs(angle)
+        MIN_ANGLE = 5
+    
+        while not aligned:
+            # ----------------------------
+            # A. Move in desired direction
+            # ----------------------------
+            # Determine direction
+            if direction > 0:
+                print(f"Turning right {angle} degrees...")
+                result = comm.Right(int(angle))
+            else:
+                print(f"Turning left {angle} degrees...")
+                result = comm.Left(int(angle))
+
+            print("Movement result:", result)
+            # ---------------------------
+            # B. Detect the object
+            # ---------------------------
+            frame, detection = capture_detection(camera)
+            if detection is None:
+                print("Failed to identify object")
+                break
+            # Object detected
+            # Retrieve image center
+            image_center = frame.shape[1]/2
+            # Retrieve bounding box coordinates
+            x1, y1, x2, y2 = detection["bbox"]
+            # ---------------------------------------------
+            # C. Object is detected, check if it's aligned
+            # ---------------------------------------------
+            if x1 <= image_center <= x2:
+                aligned = True
+                print("\nObject Aligned")
+                break
+            # -------------------------------------------
+            # D. Check for Overshoots
+            # -------------------------------------------
+            # check overshoot turning right
+            if (direction > 0) and (x2 < image_center):
+                print("Overshoot detected. Reversing direction")
+                direction = -1
+            # check overshoot turning left
+            elif (direction < 0) and (x1 > image_center):
+                print("Overshoot detected. Reversing direction")
+            # -------------------------------------------
+            # E. Reduce turning angle
+            # -------------------------------------------
+            angle = max(angle/2, MIN_ANGLE)
+    # -------------
+    # F. Clean up
+    # -------------
+    finally:
+        comm.Stop()
+        comm.Cleanup()
+    return aligned
