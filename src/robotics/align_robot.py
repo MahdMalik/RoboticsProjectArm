@@ -5,7 +5,7 @@
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 import scanning
-from scanning import is_centered, OscillationLimitReached, MAX_OSCILLATIONS
+from scanning import is_centered, MAX_OSCILLATIONS
 
 from camera.camera import Camera
 
@@ -96,6 +96,10 @@ def run_algorithm(camera, angle, comm=None):
         MAX_ALIGN_STEPS = 15
         oscillations = 0
         steps = 0
+        # commanded heading relative to the start (+ is right), and the one that came closest
+        heading = 0.0
+        best_heading = None
+        best_error = None
 
         while not aligned:
             steps += 1
@@ -109,9 +113,11 @@ def run_algorithm(camera, angle, comm=None):
             if direction > 0:
                 print(f"Turning right {angle} degrees...")
                 result = comm.Right(int(angle))
+                heading += int(angle)
             else:
                 print(f"Turning left {angle} degrees...")
                 result = comm.Left(int(angle))
+                heading -= int(angle)
 
             print("Movement result:", result)
             # ---------------------------
@@ -127,6 +133,9 @@ def run_algorithm(camera, angle, comm=None):
             # Retrieve bounding box center column
             x1, y1, x2, y2 = detection["bbox"]
             error = (x1 + x2) / 2 - image_center
+            if best_error is None or abs(error) < best_error:
+                best_error = abs(error)
+                best_heading = heading
             print(f"Box center error: {error:.1f}px ({100 * error / frame.shape[1]:.1f}% of width)")
             # ---------------------------------------------
             # C. Object is detected, check if it's aligned
@@ -147,9 +156,17 @@ def run_algorithm(camera, angle, comm=None):
                 print(f"Overshoot detected. Reversing direction "
                       f"(oscillation {oscillations}/{MAX_OSCILLATIONS})")
                 if oscillations >= MAX_OSCILLATIONS:
-                    raise OscillationLimitReached(
-                        f"Rover alignment reversed {oscillations} times without settling."
-                    )
+                    # it keeps hopping over the center: go back to the closest heading seen
+                    # and move on to the next step instead of failing
+                    back = best_heading - heading
+                    print(f"Alignment reversed {oscillations} times without settling. "
+                          f"Returning to closest heading ({best_error:.1f}px off) and moving on.")
+                    if back >= 1:
+                        comm.Right(int(round(back)))
+                    elif back <= -1:
+                        comm.Left(int(round(-back)))
+                    aligned = True
+                    break
             # -------------------------------------------
             # E. Reduce turning angle
             # -------------------------------------------

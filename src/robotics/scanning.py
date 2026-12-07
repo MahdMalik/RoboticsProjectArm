@@ -40,11 +40,7 @@ detector = ObjectDetector("src/robotics/models/weights.pt")
 # Centering configuration
 CENTER_TOLERANCE_PERCENT = 4.0 #% of frame width the box's center column may be from the image's center column, each side
 MAX_CENTERING_STEPS = 15 #prevents endless loops
-MAX_OSCILLATIONS = 5 #direction reversals allowed before giving up
-
-
-class OscillationLimitReached(Exception):
-    """Raised when centering or alignment keeps overshooting back and forth."""
+MAX_OSCILLATIONS = 5 #direction reversals allowed before settling for the closest position seen
 
 
 def is_centered(bbox, image_center, tolerance_percent=CENTER_TOLERANCE_PERCENT):
@@ -313,6 +309,22 @@ def scanning(camera):
 # CENTERING
 # ------------------------------------------------------------
 
+def settle_on_best_pan(oscillations, best_pan, current_pan):
+    """
+    Called when centering keeps overshooting: go back to the pan where the object was
+    closest to center and treat it as centered, so the run moves on to the next step.
+    """
+    print(
+        f"\nCentering reversed {oscillations} times without settling. "
+        f"Using closest pan {best_pan:.2f}° and moving on."
+    )
+    if abs(best_pan - current_pan) > TOLERANCE:
+        move_smooth({"shoulder_pan": best_pan})
+    found = True
+    centered = True
+    return found, centered, best_pan
+
+
 def centering(camera, detection, image_center,
               current_pan, previous_direction):
 
@@ -334,6 +346,10 @@ def centering(camera, detection, image_center,
     x1, y1, x2, y2 = detection["bbox"]
 
     previous_center = (x1 + x2) / 2
+
+    # closest the object has been to the image center, and the pan it happened at
+    best_pan = current_pan
+    best_error = abs(previous_center - image_center)
 
     while not centered:
 
@@ -357,6 +373,10 @@ def centering(camera, detection, image_center,
 
             # Reset lost counter when object is detected
             lost_steps = 0
+
+            if abs(error) < best_error:
+                best_error = abs(error)
+                best_pan = current_pan
 
             # ------------------------------------------------
             # b. Check if the box's center column is near the image center column
@@ -398,9 +418,7 @@ def centering(camera, detection, image_center,
                 )
 
                 if oscillations >= MAX_OSCILLATIONS:
-                    raise OscillationLimitReached(
-                        f"Arm centering reversed {oscillations} times without settling."
-                    )
+                    return settle_on_best_pan(oscillations, best_pan, current_pan)
 
             else:
 
@@ -447,9 +465,7 @@ def centering(camera, detection, image_center,
                 )
 
                 if oscillations >= MAX_OSCILLATIONS:
-                    raise OscillationLimitReached(
-                        f"Arm centering reversed {oscillations} times without settling."
-                    )
+                    return settle_on_best_pan(oscillations, best_pan, current_pan)
 
         # ----------------------------------------------------
         # e. Calculate next shoulder pan position

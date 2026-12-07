@@ -81,6 +81,9 @@ def run_algorithm(camera, comm=None):
     """
     in_range = False
     realigns = 0
+    # right after a re-align, trust it for one frame, otherwise an alignment that settled
+    # for "close enough" after oscillating would just be retried over and over
+    just_realigned = False
     own_comm = comm is None
     if own_comm:
         comm = ArduinoComm(BAUD_RATE, PORT)
@@ -125,11 +128,13 @@ def run_algorithm(camera, comm=None):
             # -----------------------------------------
             # 2b. RE-ALIGN IF THE OBJECT DRIFTED OFF CENTER
             # -----------------------------------------
-            # this runs before every "in range" exit below, so the approach can only
-            # finish on a frame that is centered, with nothing moving after it
+            # this runs before every "in range" exit below, so the approach finishes on a
+            # centered frame, unless the last re-align settled for "close enough" after oscillating
             frame_width = frame.shape[1]
             image_center = frame_width / 2
-            if not scanning.is_centered(detection["bbox"], image_center):
+            if just_realigned:
+                just_realigned = False
+            elif not scanning.is_centered(detection["bbox"], image_center):
                 realigns += 1
                 if realigns > MAX_REALIGNS:
                     print(f"Object still off center after {MAX_REALIGNS} re-alignments.")
@@ -144,6 +149,7 @@ def run_algorithm(camera, comm=None):
                 if not align_robot.run_algorithm(camera, turn, comm):
                     print("Re-alignment failed.")
                     break
+                just_realigned = True
                 # look again from the new heading before deciding to drive
                 continue
 
