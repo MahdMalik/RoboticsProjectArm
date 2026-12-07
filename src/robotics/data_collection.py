@@ -186,7 +186,7 @@ def main():
             print(detection)
             if detection:
                 print("Image Detected, Move to Grasping Pose")
-                final_positions = manipulate_pose(bus, original_positions)
+                final_positions = manipulate_pose(bus, original_positions.copy())
                 print("Final Positions")
                 for p in final_positions:
                     print(p, final_positions[p])
@@ -197,6 +197,7 @@ def main():
                 print("Gripping Closed")
                 print("Next Step: Returning to Base Configuration")
                 wait_for_key()
+                scanning.move_smooth({"wrist_flex":25})
                 scanning.move_smooth(BASE_CONFIGURATION, duration=1)
                 success = input("Success? (y/n): ").lower() == 'y'
                 if success:
@@ -226,6 +227,7 @@ def main():
         for m in scanning.MOTORS:
             bus.write("Torque_Enable", m, 0)
         bus.disconnect()
+        camera.release()
         print("Bus Disconnected")
 
 
