@@ -177,3 +177,5 @@ outputs/
 *.xml
 *.part
 /.history
+
+src/robotics/vision/debug)images
