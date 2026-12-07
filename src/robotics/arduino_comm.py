@@ -8,7 +8,8 @@ import serial
 BAUD_RATE = 115200
 PORT = "/dev/ttyUSB0"
 DEFAULT_WAIT = 1
-BOUNDED_WAIT = 6
+# longest bounded move at half speed: 255 cm x 80 ms = 20.4 s, a 180 turn caps at 7.6 s
+BOUNDED_WAIT = 25
 MAX_DISTANCE_CM = 255
 MAX_TURN_DEGREES = 180
 MAX_PLAN_STEPS = 8
