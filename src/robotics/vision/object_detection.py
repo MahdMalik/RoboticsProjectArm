@@ -5,23 +5,7 @@ import time
 from datetime import datetime
 
 import numpy as np
-import torch
-
-
-def pick_device():
-    """Use the first CUDA GPU when torch can see one, otherwise the CPU (and say why)."""
-    if torch.cuda.is_available():
-        device = "cuda:0"
-        print(f"[YOLO] Using GPU: {torch.cuda.get_device_name(0)} (torch {torch.__version__}, CUDA {torch.version.cuda})")
-        return device
-
-    if torch.version.cuda is None:
-        reason = "this torch build has no CUDA support (CPU-only wheel)"
-    else:
-        reason = (f"torch was built for CUDA {torch.version.cuda} but cannot use this GPU. "
-                  "On a Jetson that usually means a desktop/server torch wheel instead of NVIDIA's JetPack build")
-    print(f"[YOLO] WARNING: running on CPU, {reason}. torch {torch.__version__}")
-    return "cpu"
+from torch_device import pick_device
 
 
 class ObjectDetector:
@@ -30,7 +14,7 @@ class ObjectDetector:
         self.model = YOLO(model_path)
         self.confidence = confidence
         # None picks automatically, or pass "cpu" / "cuda:0" to force one
-        self.device = device if device is not None else pick_device()
+        self.device = device if device is not None else pick_device("YOLO")
         # half precision roughly doubles speed on the GPU, the CPU does not support it
         self.half = self.device.startswith("cuda")
         #debug image directory

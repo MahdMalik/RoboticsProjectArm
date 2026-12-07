@@ -186,7 +186,13 @@ def main():
             print(detection)
             if detection:
                 print("Image Detected, Move to Grasping Pose")
+<<<<<<< HEAD
                 final_positions = manipulate_pose(bus, original_positions.copy())
+=======
+                # pass a copy: manipulate_pose edits the dict in place, which used to overwrite
+                # original_positions with the final pose (every row before this fix has original == final)
+                final_positions = manipulate_pose(bus, dict(original_positions))
+>>>>>>> 0ce3624f675b39709ae75f31bdf64c79479b66b6
                 print("Final Positions")
                 for p in final_positions:
                     print(p, final_positions[p])

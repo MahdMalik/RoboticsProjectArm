@@ -1,0 +1,107 @@
+# -----------------------
+# grasp_policy.py
+# Small imitation-learning model: bounding box (+ optional starting joints) -> final grasp joints.
+# Train it with train_grasp.py, use it with GraspPolicy.load(...).predict(...)
+# -----------------------
+import torch
+from torch import nn
+
+from torch_device import pick_device
+
+JOINTS = [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
+]
+
+DEFAULT_MODEL_PATH = "src/robotics/models/grasp_policy.pt"
+
+
+def bbox_features(bbox, image_width, image_height):
+    """
+    Box as center x, center y, width, height, each as a fraction of the image (0 to 1).
+    Same information as the corners, but easier to learn from and independent of resolution.
+    """
+    x1, y1, x2, y2 = bbox
+    return [
+        (x1 + x2) / 2 / image_width,
+        (y1 + y2) / 2 / image_height,
+        (x2 - x1) / image_width,
+        (y2 - y1) / image_height,
+    ]
+
+
+class GraspMLP(nn.Module):
+    def __init__(self, n_inputs, n_outputs, hidden, dropout):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_inputs, hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, n_outputs),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class GraspPolicy:
+    """Loads a trained checkpoint and predicts final joint positions in degrees."""
+
+    def __init__(self, checkpoint, device=None):
+        self.device = device if device is not None else pick_device("grasp")
+        self.config = checkpoint["config"]
+        self.use_joint_inputs = checkpoint["use_joint_inputs"]
+        self.image_size = checkpoint["image_size"]
+        # top-down grasps keep some joints at one value, those are stored, not predicted
+        self.predicted_joints = checkpoint.get("predicted_joints", JOINTS)
+        self.fixed_joints = checkpoint.get("fixed_joints", {})
+
+        self.model = GraspMLP(
+            checkpoint["n_inputs"], len(self.predicted_joints),
+            self.config["hidden"], self.config["dropout"],
+        ).to(self.device)
+        self.model.load_state_dict(checkpoint["state_dict"])
+        self.model.eval()
+
+        stats = checkpoint["stats"]
+        self.x_mean = torch.tensor(stats["x_mean"], device=self.device)
+        self.x_std = torch.tensor(stats["x_std"], device=self.device)
+        self.y_mean = torch.tensor(stats["y_mean"], device=self.device)
+        self.y_std = torch.tensor(stats["y_std"], device=self.device)
+
+    @classmethod
+    def load(cls, path=DEFAULT_MODEL_PATH, device=None):
+        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+        return cls(checkpoint, device)
+
+    def predict(self, bbox, frame_shape=None, current_joints=None):
+        """
+        bbox: (x1, y1, x2, y2) in pixels
+        frame_shape: frame.shape, defaults to the image size used in training
+        current_joints: dict of joint -> degrees, only needed if the model was trained with them
+        returns: dict of joint -> predicted final position in degrees
+        """
+        if frame_shape is not None:
+            height, width = frame_shape[0], frame_shape[1]
+        else:
+            width, height = self.image_size
+
+        features = bbox_features(bbox, width, height)
+        if self.use_joint_inputs:
+            if current_joints is None:
+                raise ValueError("this model was trained with joint inputs, pass current_joints")
+            features += [current_joints[j] for j in JOINTS]
+
+        x = torch.tensor([features], dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            y = self.model((x - self.x_mean) / self.x_std) * self.y_std + self.y_mean
+        result = dict(self.fixed_joints)
+        result.update({joint: float(value) for joint, value in zip(self.predicted_joints, y[0].tolist())})
+        return {joint: result[joint] for joint in JOINTS}
