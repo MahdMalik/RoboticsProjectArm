@@ -33,7 +33,10 @@ BASE_CONFIGURATION = {
         "elbow_flex": 115.0,
         "wrist_flex": 20.0,
         "wrist_roll": 10.0,
-        "gripper": 20.0,
+        # 50 is fully closed (the fingers touch). Anything lower makes the servo push the
+        # fingers into each other until its overload protection trips ("Overload error!" on
+        # id 6). This used to be 20, which is what crashed the run after a missed grasp.
+        "gripper": grasp_inference.GRIPPER_CLOSED,
         }
 
 
@@ -205,12 +208,20 @@ def main():
         if connected:
             holding = grasped and KEEP_HOLDING
             if not holding:
-                # Disable torque
+                # Disable torque. One at a time and never raising: a servo that tripped its
+                # overload protection answers every packet with an error, and that must not
+                # stop the others from being turned off (or hide the real error above).
                 for m in scanning.MOTORS:
-                    scanning.bus.write("Torque_Enable", m, 0)
+                    try:
+                        scanning.bus.write("Torque_Enable", m, 0)
+                    except Exception as e:
+                        print(f"WARNING: couldn't turn torque off on {m} ({e}).")
 
             # disconnect() turns torque off by default, which would drop a held cube
-            scanning.bus.disconnect(disable_torque=not holding)
+            try:
+                scanning.bus.disconnect(disable_torque=not holding)
+            except Exception as e:
+                print(f"WARNING: disconnect reported an error ({e}).")
 
             print("Disconnected.")
         print("\nController finished.")
