@@ -39,6 +39,30 @@ RANGE_MARGIN_DEG = 5.0
 # slower moves near the cube
 DESCEND_DURATION = 1.5
 MOVE_DURATION = 1.0
+# judge="gripper": after lifting, a gripper still this far above GRIPPER_CLOSED means the
+# cube is between the fingers (an empty gripper closes all the way to ~50)
+GRIPPER_HELD_MARGIN = 3.0
+
+# ---- gentle closing ----
+# STS3215 torque cap for the gripper, 0-1000 = 0-100% of max (lerobot's SO-100 uses 50%).
+# Keeps a stalled gripper from cooking itself or tripping the servo's overload protection.
+GRIPPER_TORQUE_LIMIT = 500
+# close in steps of this much every GRIPPER_STEP_DELAY seconds
+GRIPPER_CLOSE_STEP = 2.0
+GRIPPER_STEP_DELAY = 0.05
+# fingers moved less than this for GRIPPER_STALL_CHECKS checks in a row = they hit the cube
+GRIPPER_STALL_MOVE = 0.5
+GRIPPER_STALL_CHECKS = 4
+# once stalled on the cube, hold the goal this far past where the fingers stopped: that gap is
+# what sets the squeeze (bigger = firmer grip, more strain). Raise it if the cube slips out.
+GRIPPER_SQUEEZE = 3.0
+GRIPPER_CLOSE_TIMEOUT = 4.0
+
+# what attempt_grasp returns
+SUCCESS = "success"
+FAILED = "failed"        # grasped and lifted, but nothing in the gripper
+NO_CUBE = "no_cube"      # the camera didn't see a cube, nothing moved toward it
+ABORTED = "aborted"      # a person pressed x
 
 
 # ------------------------------------------------
@@ -118,15 +142,105 @@ def log_attempt(frame, bbox, angle, predicted, commanded, success):
 # ------------------------------------------------
 # ONE GRASP ATTEMPT
 # ------------------------------------------------
-def attempt_grasp(camera, policy, step_mode):
-    """Returns True if an attempt was made (and logged), False if it was skipped or aborted."""
+def limit_gripper_torque():
+    """Cap the gripper's torque (RAM register, resets when the servo loses power)."""
+    try:
+        scanning.bus.write("Torque_Limit", "gripper", GRIPPER_TORQUE_LIMIT)
+    except Exception as e:
+        print(f"WARNING: couldn't set the gripper torque limit ({e}), it will close at full force.")
+
+
+def read_gripper_load():
+    """Present_Load in 0.1% of max torque (sign bit dropped), None if it can't be read."""
+    try:
+        return abs(scanning.bus.read("Present_Load", "gripper")) % 1024
+    except Exception:
+        return None
+
+
+def close_gripper():
+    """Close in small steps and stop pushing once the fingers stall on the cube.
+
+    Commanding the gripper straight to GRIPPER_CLOSED with a cube in the way leaves the motor
+    stalled against it at full effort until something gives (overload trip, hot servo).
+    Instead, when the fingers stop moving, the goal is parked GRIPPER_SQUEEZE past where they
+    stopped, so the servo holds the cube with a small, steady force.
+    Returns where the fingers ended up."""
+    position = scanning.bus.read("Present_Position", "gripper")
+    goal = position
+    still = 0
+    start = time.perf_counter()
+
+    while time.perf_counter() - start < GRIPPER_CLOSE_TIMEOUT:
+        if goal > GRIPPER_CLOSED:
+            goal = max(goal - GRIPPER_CLOSE_STEP, GRIPPER_CLOSED)
+            scanning.bus.write("Goal_Position", "gripper", goal)
+        time.sleep(GRIPPER_STEP_DELAY)
+
+        new_position = scanning.bus.read("Present_Position", "gripper")
+        still = still + 1 if abs(new_position - position) < GRIPPER_STALL_MOVE else 0
+        position = new_position
+
+        if position <= GRIPPER_CLOSED + 1.0:
+            print(f"Gripper closed all the way ({position:.1f}), nothing in the way.")
+            return position
+        if still >= GRIPPER_STALL_CHECKS and goal < position - GRIPPER_SQUEEZE:
+            break
+    else:
+        print("WARNING: gripper close timed out.")
+
+    hold = max(position - GRIPPER_SQUEEZE, GRIPPER_CLOSED)
+    scanning.bus.write("Goal_Position", "gripper", hold)
+    print(f"Gripper stopped on something at {position:.1f}, holding with goal {hold:.1f} "
+          f"(load {read_gripper_load()})")
+    return position
+
+
+def gripper_holds_something():
+    """After the lift: fingers still held apart by the cube = success.
+
+    If the servo tripped its overload protection it drops torque, the fingers can sit wherever
+    they stopped and the position alone would look like a grasp. So a trip (torque off, or the
+    servo answering with an error) counts as a miss, and torque is turned back on."""
+    try:
+        torque_on = scanning.bus.read("Torque_Enable", "gripper") == 1
+        position = scanning.bus.read("Present_Position", "gripper")
+    except Exception as e:
+        torque_on, position = False, None
+        print(f"Gripper servo reported an error ({e}).")
+
+    if not torque_on:
+        print("Gripper torque is OFF (overload protection tripped?), counting this as a miss.")
+        try:
+            scanning.bus.write("Torque_Enable", "gripper", 1)
+            limit_gripper_torque()
+        except Exception as e:
+            print(f"WARNING: couldn't turn the gripper back on ({e}).")
+        return False
+
+    held = position > GRIPPER_CLOSED + GRIPPER_HELD_MARGIN
+    print(f"Gripper at {position:.1f} (closed is {GRIPPER_CLOSED:.0f}), load {read_gripper_load()} -> "
+          f"{'something is held' if held else 'empty'}")
+    return held
+
+
+def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", drop_on_success=True):
+    """One grasp from the data-collection base pose.
+
+    step_mode       ask before every move
+    confirm_descend ask before the descend even when step_mode is off
+    judge           "ask" = a person types y/n, "gripper" = decide from the gripper position
+    drop_on_success put the cube down at DROPPING_POSE, otherwise keep holding it
+
+    Returns SUCCESS, FAILED, NO_CUBE or ABORTED. SUCCESS and FAILED are logged."""
+    limit_gripper_torque()
     scanning.move_smooth(BASE_CONFIGURATION, duration=MOVE_DURATION)
 
     print("\nCapturing image...")
     frame, detection = capture_detection(camera)
     if not detection:
-        print("No cube detected, move it into view and try again.")
-        return False
+        print("No cube detected.")
+        return NO_CUBE
     bbox = detection["bbox"]
     angle = cube_angle(frame, bbox)
     print(f"Box: {[round(v, 1) for v in bbox]} | cube angle: "
@@ -141,26 +255,26 @@ def attempt_grasp(camera, policy, step_mode):
 
     # ---- 1. turn toward the cube and open, arm still up ----
     if not ask("Next: pan / roll toward the cube and open the gripper.", step_mode):
-        return False
+        return ABORTED
     scanning.move_smooth({j: target[j] for j in ("shoulder_pan", "wrist_roll", "gripper")},
                          duration=MOVE_DURATION)
 
     # ---- 2. hover above it ----
     if not ask("Next: move to the hover pose above the cube.", step_mode):
-        return False
+        return ABORTED
     scanning.move_smooth({j: hover[j] for j in ("shoulder_lift", "elbow_flex", "wrist_flex")},
                          duration=MOVE_DURATION)
 
-    # ---- 3. descend (always asks, this is the move that can hit the table) ----
-    if not ask("Next: descend onto the cube.", step_mode, always=True):
-        return False
+    # ---- 3. descend (the move that can hit the table) ----
+    if not ask("Next: descend onto the cube.", step_mode, always=confirm_descend):
+        return ABORTED
     scanning.move_smooth({"shoulder_lift": target["shoulder_lift"]}, duration=DESCEND_DURATION)
 
     # ---- 4. grasp ----
     if not ask("Next: close the gripper.", step_mode):
-        return False
-    print("Closing gripper (a held cube stops it early, a timeout warning there is normal)")
-    scanning.move_smooth({"gripper": GRIPPER_CLOSED})
+        return ABORTED
+    print("Closing gripper...")
+    close_gripper()
 
     # ---- 5. lift back up ----
     print("Lifting...")
@@ -168,16 +282,20 @@ def attempt_grasp(camera, policy, step_mode):
     scanning.move_smooth({j: v for j, v in BASE_CONFIGURATION.items() if j != "gripper"},
                          duration=MOVE_DURATION)
 
-    success = input("Is the cube in the gripper? (y/n): ").strip().lower() == "y"
+    if judge == "gripper":
+        success = gripper_holds_something()
+    else:
+        success = input("Is the cube in the gripper? (y/n): ").strip().lower() == "y"
     log_attempt(frame, bbox, angle, predicted, target, success)
 
     if success:
-        print("Dropping the cube...")
-        scanning.move_smooth(DROPPING_POSE, duration=MOVE_DURATION)
-        scanning.move_smooth({"gripper": 75})
-    else:
-        scanning.move_smooth({"gripper": GRIPPER_MIN_OPEN})
-    return True
+        if drop_on_success:
+            print("Dropping the cube...")
+            scanning.move_smooth(DROPPING_POSE, duration=MOVE_DURATION)
+            scanning.move_smooth({"gripper": 75})
+        return SUCCESS
+    scanning.move_smooth({"gripper": GRIPPER_MIN_OPEN})
+    return FAILED
 
 
 # ------------------------------------------------

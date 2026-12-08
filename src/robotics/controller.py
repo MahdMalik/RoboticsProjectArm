@@ -5,9 +5,17 @@
 import scanning
 import align_robot
 import approach
+import grasp_inference
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
+from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
+
+# how many grasps to try before giving up; every miss goes back to scan -> align -> approach
+MAX_GRASP_ATTEMPTS = 3
+# press p before the arm descends onto the cube (x skips it). Set False for a fully hands-off run
+# once you trust the model on this setup.
+CONFIRM_DESCEND = True
 
 BASE_CONFIGURATION = {
         "shoulder_pan": 0.0,
@@ -26,6 +34,10 @@ def main():
     connected = False
 
     try:
+
+        # load the grasp model first so a missing/broken model fails before anything moves
+        policy = GraspPolicy.load(DEFAULT_MODEL_PATH)
+        print(f"Loaded grasp model {DEFAULT_MODEL_PATH}")
 
         # ------------------------------------------------
         # 1. INITIALIZE HARDWARE
@@ -66,13 +78,12 @@ def main():
             print("Error: Arduino did not respond to handshake.")
             return
         print("Arduino connected.")
-        scanned = False
-        aligned = False
-        in_range = False
+        grasp_attempts = 0
+        grasped = False
         # ------------------------------------------------
         # 2. SCANNING / CENTERING
         # ------------------------------------------------
-        while not scanned or not aligned or not in_range:
+        while not grasped:
             print("\nStarting scanning and centering...")
 
             centered_pan = scanning.run_algorithm(
@@ -81,7 +92,6 @@ def main():
             )
 
             print("\nSCANNING COMPLETE")
-            scanned = True
             print(f"Centered pan angle: {centered_pan:.2f}°")
 
             scanning.move_smooth({"shoulder_pan": 0.0})
@@ -98,7 +108,6 @@ def main():
                 print("\nROBOT ALIGNMENT COMPLETE")
             else:
                 print("\nROBOT ALIGNMENT FAILED")
-                scanned = False
                 continue
 
             # ----------------
@@ -109,9 +118,40 @@ def main():
                 print("\nAPPROACH SUCCESSFUL")
             else:
                 print("\nAPPROACH FAILED")
-                scanned = False
-                aligned = False
                 continue
+
+            # ----------------
+            # 5. Grasp
+            # ----------------
+            grasp_attempts += 1
+            print(f"\nGRASP ATTEMPT {grasp_attempts}/{MAX_GRASP_ATTEMPTS}")
+            result = grasp_inference.attempt_grasp(
+                camera, policy,
+                step_mode=False,
+                confirm_descend=CONFIRM_DESCEND,
+                judge="gripper",
+                drop_on_success=False,
+            )
+
+            if result == grasp_inference.SUCCESS:
+                grasped = True
+                print("\nGRASP SUCCESSFUL, holding the cube")
+                break
+            if result == grasp_inference.ABORTED:
+                print("\nGRASP ABORTED by user, stopping.")
+                break
+
+            print("\nGRASP FAILED" if result == grasp_inference.FAILED
+                  else "\nGRASP SKIPPED: cube not visible from the grasp pose")
+            if grasp_attempts >= MAX_GRASP_ATTEMPTS:
+                print(f"Giving up after {MAX_GRASP_ATTEMPTS} grasp attempts.")
+                break
+            # back to the scanning pose and start over: the cube may have been nudged
+            scanning.move_smooth(BASE_CONFIGURATION)
+
+        if grasped:
+            # turning torque off below lets the arm go limp and drop the cube, so wait for a person
+            input("\nHolding the cube. Press Enter to release the arm (torque off, the cube will drop)...")
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
 
