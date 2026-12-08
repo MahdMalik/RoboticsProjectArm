@@ -11,7 +11,7 @@ from vision.cube_angle import cube_angle, angle_to_csv, ANGLE_METHOD
 
 DATA_DIR = Path(__file__).parent / "grasp_data"
 IMAGE_DIR = DATA_DIR / "images"
-CSV_FILE = DATA_DIR / "grasps_v2.csv"
+CSV_FILE = DATA_DIR / "grasps.csv"
 # Create directories if they don't exist
 IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 
