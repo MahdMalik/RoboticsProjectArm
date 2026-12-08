@@ -2,6 +2,8 @@
 # controller.py
 # Author: Stephen Belcher
 # ------------------------
+import time
+
 import scanning
 import align_robot
 import approach
@@ -17,9 +19,11 @@ from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
 MAX_GRASP_ATTEMPTS = 3
 # how many times to go back to searching because the cube wasn't visible from the grasp pose
 MAX_RESEARCHES = 3
-# press p before the arm descends onto the cube (x skips it). Set False for a fully hands-off run
-# once you trust the model on this setup.
-CONFIRM_DESCEND = True
+# True: press p before the arm descends onto the cube (x skips it). False: fully hands-off run
+CONFIRM_DESCEND = False
+# after a successful grasp, hold the cube this long before the arm is released (torque off
+# drops the cube and lets the arm go limp)
+HOLD_SECONDS = 5
 
 BASE_CONFIGURATION = {
         "shoulder_pan": 0.0,
@@ -175,8 +179,9 @@ def main():
                 scanning.move_smooth(BASE_CONFIGURATION)
 
         if grasped:
-            # turning torque off below lets the arm go limp and drop the cube, so wait for a person
-            input("\nHolding the cube. Press Enter to release the arm (torque off, the cube will drop)...")
+            # turning torque off below lets the arm go limp and drop the cube
+            print(f"\nHolding the cube for {HOLD_SECONDS} s, then releasing the arm (torque off, the cube will drop)...")
+            time.sleep(HOLD_SECONDS)
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
 

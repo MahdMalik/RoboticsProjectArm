@@ -47,6 +47,29 @@ def capture_detection(camera):
     detection = get_detection(frame)
     return frame, detection
 
+# when the next drive would be this short or less and the wrist can still look further down,
+# tilt the wrist the rest of the way instead of driving: the last small drive overshot, the
+# cube ended up too close to grasp
+LAST_DRIVE_CM = 5
+TARGET_ANGLE = 50
+ANGLE_INCREMENT = 5
+ANGLE_TOLERANCE = 2.5
+
+
+def next_wrist_angle(current_angle):
+    """Next look-down angle, on the 5 degree grid of WRIST_ANGLE_DISTANCE (46.3 -> 50, not 51.3)."""
+    step = (current_angle + ANGLE_TOLERANCE) // ANGLE_INCREMENT * ANGLE_INCREMENT + ANGLE_INCREMENT
+    return min(step, TARGET_ANGLE)
+
+
+def look_down_to(angle):
+    """Tilt the wrist to `angle`. Returns the angle to plan with: the one read back, but never
+    counted as more than ANGLE_TOLERANCE short of the command, so a wrist that sags a few degrees
+    under load still counts as having reached the last step (no endless re-tilting)."""
+    scanning.move_smooth({"wrist_flex": angle})
+    return max(scanning.read_positions()["wrist_flex"], angle - ANGLE_TOLERANCE)
+
+
 def get_minimum_distance(wrist_angle):
     closest_angle = min(
         WRIST_ANGLE_DISTANCE.keys(),
@@ -94,11 +117,6 @@ def run_algorithm(camera, comm=None):
                 print("Error: Arduino did not respond to handshake.")
                 return False
             print("handshake accepted")
-        # Loop:
-        TARGET_ANGLE = 50
-        ANGLE_INCREMENT = 5
-        ANGLE_TOLERANCE = 2.5
-
         current_config = scanning.read_positions()
         current_angle = current_config["wrist_flex"]
 
@@ -119,10 +137,7 @@ def run_algorithm(camera, comm=None):
                     break
                 else:
                     print("Object not visible. Looking further down.")
-                    next_angle = min(current_angle + ANGLE_INCREMENT, TARGET_ANGLE)
-                    scanning.move_smooth({"wrist_flex": next_angle})
-                    current_config = scanning.read_positions()
-                    current_angle = current_config["wrist_flex"]
+                    current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
 
             # -----------------------------------------
@@ -160,24 +175,25 @@ def run_algorithm(camera, comm=None):
                     break
                 else:
                     print("Object is too low in image. Looking further down")
-                    next_angle = min(current_angle + ANGLE_INCREMENT, TARGET_ANGLE)
-
-                    scanning.move_smooth({"wrist_flex": next_angle})
-
-                    # Read actual joint position after movement
-                    current_config = scanning.read_positions()
-                    current_angle = current_config["wrist_flex"]
-
+                    current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
 
             # -----------------------------------------
             # 3. MOVE ROBOT FORWARD
             # -----------------------------------------
 
-            safe_distance = get_minimum_distance(current_angle)
+            # wrist all the way down = the grasp pose's camera view, the cube is close enough
+            # (47.5 is as near the 45 row as the 50 one, it must not count as "5 cm more")
+            safe_distance = 0 if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE \
+                else get_minimum_distance(current_angle)
             if safe_distance == 0:
                 in_range = True
                 break
+            if safe_distance <= LAST_DRIVE_CM and current_angle < TARGET_ANGLE - ANGLE_TOLERANCE:
+                print(f"Wrist angle: {current_angle:.2f} degrees, only {safe_distance} cm left: "
+                      "looking further down instead of driving closer")
+                current_angle = look_down_to(TARGET_ANGLE)
+                continue
             print(f"Wrist angle: {current_angle:.2f} degrees")
             print(f"Attempting to move {safe_distance} cm")
 
