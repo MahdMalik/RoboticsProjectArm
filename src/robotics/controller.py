@@ -21,8 +21,10 @@ MAX_GRASP_ATTEMPTS = 3
 MAX_RESEARCHES = 3
 # True: press p before the arm descends onto the cube (x skips it). False: fully hands-off run
 CONFIRM_DESCEND = False
-# after a successful grasp, hold the cube this long before the arm is released (torque off
-# drops the cube and lets the arm go limp)
+# after a successful grasp everything stops (rover stopped, no more searching) and the program
+# ends with the arm still holding the cube: torque is left on, so the arm stays where it is.
+# False = old behavior: hold HOLD_SECONDS, then torque off (the arm goes limp, the cube drops).
+KEEP_HOLDING = True
 HOLD_SECONDS = 5
 
 BASE_CONFIGURATION = {
@@ -40,6 +42,7 @@ def main():
     camera = None
     comm = None
     connected = False
+    grasped = False
 
     try:
 
@@ -179,9 +182,15 @@ def main():
                 scanning.move_smooth(BASE_CONFIGURATION)
 
         if grasped:
-            # turning torque off below lets the arm go limp and drop the cube
-            print(f"\nHolding the cube for {HOLD_SECONDS} s, then releasing the arm (torque off, the cube will drop)...")
-            time.sleep(HOLD_SECONDS)
+            print("\nDONE: cube picked up, stopping.")
+            if KEEP_HOLDING:
+                print("The arm keeps holding the cube (torque stays on after the program ends). "
+                      "To release it, run a script that turns torque off, or power-cycle the arm.")
+            else:
+                # turning torque off below lets the arm go limp and drop the cube
+                print(f"Holding the cube for {HOLD_SECONDS} s, then releasing the arm "
+                      "(torque off, the cube will drop)...")
+                time.sleep(HOLD_SECONDS)
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
 
@@ -194,11 +203,14 @@ def main():
             comm.Cleanup()
         #disconnect hardware
         if connected:
-        # Disable torque
-            for m in scanning.MOTORS:
-                scanning.bus.write("Torque_Enable", m, 0)
+            holding = grasped and KEEP_HOLDING
+            if not holding:
+                # Disable torque
+                for m in scanning.MOTORS:
+                    scanning.bus.write("Torque_Enable", m, 0)
 
-            scanning.bus.disconnect()
+            # disconnect() turns torque off by default, which would drop a held cube
+            scanning.bus.disconnect(disable_torque=not holding)
 
             print("Disconnected.")
         print("\nController finished.")
