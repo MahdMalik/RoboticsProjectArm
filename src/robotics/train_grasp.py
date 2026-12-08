@@ -31,6 +31,8 @@ DEFAULT_CSV = "src/robotics/grasp_data/grasps.csv"
 TOP_DOWN_FIXED_JOINTS = "wrist_roll,gripper"
 IMAGE_SIZE = (640, 480)  # width, height of the camera frames in the csv
 N_BBOX_FEATURES = 4
+# with the cube angle on, its two features come right after the box features (build_tensors)
+ANGLE_COLUMNS = slice(N_BBOX_FEATURES, N_BBOX_FEATURES + 2)
 
 
 # ------------------------------------------------
@@ -171,6 +173,9 @@ def auto_config(n_train):
         "hidden": hidden,
         "dropout": dropout,
         "bbox_noise": 0.01,  # training jitter on box features, about 6 px, mimics YOLO wobble
+        # chance per demo per batch of hiding its cube angle (as if GrabCut failed), so the model
+        # also learns what to do when the live pipeline can't measure the angle
+        "angle_dropout": 0.25,
     }
 
 
@@ -184,10 +189,12 @@ def mae_degrees(model, x, y, stats):
     return (pred - y).abs().mean(0)
 
 
-def train_model(x_train, y_train, config, device, x_val=None, y_val=None, epochs=None, seed=0):
+def train_model(x_train, y_train, config, device, x_val=None, y_val=None, epochs=None, seed=0,
+                has_angle=False):
     """
     With validation data: early stopping, returns the best epoch.
     Without: trains exactly `epochs` epochs (used for the final model).
+    has_angle: x holds the cube angle features (ANGLE_COLUMNS), so angle dropout applies.
     """
     torch.manual_seed(seed)
     stats = fit_stats(x_train, y_train)
@@ -196,6 +203,10 @@ def train_model(x_train, y_train, config, device, x_val=None, y_val=None, epochs
     # noise is set in image fractions, convert to standardized units per box feature
     noise_scale = torch.zeros(x_train.shape[1], device=device)
     noise_scale[:N_BBOX_FEATURES] = config["bbox_noise"] / stats["x_std"][:N_BBOX_FEATURES]
+    # angle dropout: "unknown angle" is (0, 0) before standardizing (grasp_policy.angle_features),
+    # so that is what a hidden angle has to look like after it too
+    angle_dropout = config.get("angle_dropout", 0.0) if has_angle else 0.0
+    unknown_angle = (0.0 - stats["x_mean"][ANGLE_COLUMNS]) / stats["x_std"][ANGLE_COLUMNS]
 
     model = GraspMLP(x_train.shape[1], y_train.shape[1], config["hidden"], config["dropout"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config["lr"], weight_decay=config["weight_decay"])
@@ -211,6 +222,9 @@ def train_model(x_train, y_train, config, device, x_val=None, y_val=None, epochs
         for start in range(0, n, config["batch"]):
             idx = order[start:start + config["batch"]]
             xb = xn[idx] + torch.randn_like(xn[idx]) * noise_scale
+            if angle_dropout > 0:
+                hide = torch.rand(len(idx), 1, device=device) < angle_dropout
+                xb[:, ANGLE_COLUMNS] = torch.where(hide, unknown_angle, xb[:, ANGLE_COLUMNS])
             loss = loss_fn(model(xb), yn[idx])
             optimizer.zero_grad()
             loss.backward()
@@ -248,7 +262,7 @@ def ridge_mae(x_train, y_train, x_val, y_val, alpha=1.0):
     return (pred - y_val).abs().mean(0)
 
 
-def cross_validate(x, y, config, device, folds, seed, fixed_y=None):
+def cross_validate(x, y, config, device, folds, seed, fixed_y=None, has_angle=False):
     n = x.shape[0]
     order = list(range(n))
     random.Random(seed).shuffle(order)
@@ -258,7 +272,8 @@ def cross_validate(x, y, config, device, folds, seed, fixed_y=None):
     for k, val_idx in enumerate(chunks):
         train_idx = [i for i in order if i not in set(val_idx)]
         xt, yt, xv, yv = x[train_idx], y[train_idx], x[val_idx], y[val_idx]
-        model, stats, best_epoch = train_model(xt, yt, config, device, xv, yv, seed=seed + k)
+        model, stats, best_epoch = train_model(xt, yt, config, device, xv, yv, seed=seed + k,
+                                               has_angle=has_angle)
         results["mlp_val"].append(mae_degrees(model, xv, yv, stats))
         results["mlp_train"].append(mae_degrees(model, xt, yt, stats))
         results["ridge"].append(ridge_mae(xt, yt, xv, yv))
@@ -321,7 +336,7 @@ def main():
     parser.add_argument("--fixed-joints", default="",
                         help=f'joints set to their median instead of learned, e.g. "{TOP_DOWN_FIXED_JOINTS}" '
                              'for top-down grasps (default: learn all)')
-    for name in ("epochs", "batch", "lr", "weight_decay", "hidden", "dropout"):
+    for name in ("epochs", "batch", "lr", "weight_decay", "hidden", "dropout", "angle_dropout"):
         parser.add_argument(f"--{name.replace('_', '-')}", type=float, default=None,
                             help="override the automatic value")
     args = parser.parse_args()
@@ -361,7 +376,7 @@ def main():
     folds = max(2, min(args.folds, n))
 
     config = auto_config(int(n * (folds - 1) / folds))
-    for name in ("batch", "lr", "weight_decay", "hidden", "dropout"):
+    for name in ("batch", "lr", "weight_decay", "hidden", "dropout", "angle_dropout"):
         value = getattr(args, name)
         if value is not None:
             config[name] = int(value) if name in ("batch", "hidden") else value
@@ -373,7 +388,8 @@ def main():
     def run_cv(complete, angle):
         print(f"\n{folds}-fold cross validation, box completion {'ON' if complete else 'OFF'}, "
               f"cube angle {'ON' if angle else 'OFF'}:")
-        return cross_validate(inputs[(complete, angle)], y, config, device, folds, args.seed, fixed_y)
+        return cross_validate(inputs[(complete, angle)], y, config, device, folds, args.seed, fixed_y,
+                              has_angle=angle)
 
     def decide(name, choice, results_off, run_on):
         """auto: keep a feature only if it clearly lowers the held-out error (a tie is noise)."""
@@ -395,7 +411,8 @@ def main():
     final_epochs = int(statistics.median(cv["best_epochs"]))
     print(f"\nTraining final model on all {n} demos for {final_epochs} epochs "
           f"(median best epoch from cross validation)...")
-    model, stats, _ = train_model(x, y, config, device, epochs=final_epochs, seed=args.seed)
+    model, stats, _ = train_model(x, y, config, device, epochs=final_epochs, seed=args.seed,
+                                  has_angle=use_angle)
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save({
