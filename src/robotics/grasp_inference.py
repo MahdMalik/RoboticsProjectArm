@@ -147,7 +147,7 @@ def log_attempt(frame, bbox, angle, predicted, commanded, success):
         writer.writerow(row)
 
     with open(RESULTS_CSV, newline="") as f:
-        results = [r["success"] == "True" for r in csv.DictReader(f)]
+        results = [r["success"].strip().lower() in ("true", "1", "yes") for r in csv.DictReader(f)]
     print(f"Logged attempt {attempt_id}. Success rate so far: "
           f"{sum(results)}/{len(results)} ({100 * sum(results) / len(results):.0f}%)")
 

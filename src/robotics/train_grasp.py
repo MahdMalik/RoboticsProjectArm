@@ -33,6 +33,7 @@ IMAGE_SIZE = (640, 480)  # width, height of the camera frames in the csv
 N_BBOX_FEATURES = 4
 # with the cube angle on, its two features come right after the box features (build_tensors)
 ANGLE_COLUMNS = slice(N_BBOX_FEATURES, N_BBOX_FEATURES + 2)
+MANUAL_ANGLE_METHOD = "manual"
 
 
 # ------------------------------------------------
@@ -47,8 +48,9 @@ def fill_missing_angles(path, rows, fieldnames):
     from vision.cube_angle import cube_angle, angle_to_csv, angle_from_csv, ANGLE_METHOD
     import cv2
 
-    todo = [r for r in rows
-            if not angle_from_csv(r.get("cube_angle"))[0] or r.get("cube_angle_method") != ANGLE_METHOD]
+    # cube_angle_method "manual" = labeled by hand from the image, never re-measured
+    todo = [r for r in rows if r.get("cube_angle_method") != MANUAL_ANGLE_METHOD and
+            (not angle_from_csv(r.get("cube_angle"))[0] or r.get("cube_angle_method") != ANGLE_METHOD)]
     if not todo:
         return fieldnames
     print(f"Measuring cube angle ({ANGLE_METHOD}) for {len(todo)} demos without a current one...")
@@ -81,9 +83,14 @@ def load_rows(path, include_failures=False, fill_angles=True):
         rows = list(reader)
     if fill_angles:
         fill_missing_angles(path, rows, fieldnames)
-    kept = [r for r in rows if include_failures or r["success"] == "True"]
+    # case-insensitive: Excel saves True/False as TRUE/FALSE
+    kept = [r for r in rows if include_failures or r["success"].strip().lower() in ("true", "1", "yes")]
     print(f"Loaded {len(rows)} demos, using {len(kept)}"
           f"{'' if include_failures else ' successful ones'}")
+    if not kept:
+        values = sorted({r["success"] for r in rows})
+        raise SystemExit(f"No demos to train on. The success column holds {values}, "
+                         "expected True/False (or pass --include-failures).")
     return kept
 
 
