@@ -268,8 +268,11 @@ def main():
             print(detection)
             if detection:
                 print("Image Detected, Move to Grasping Pose")
-                # pass a copy
-                final_positions = manipulate_pose(bus, dict(original_positions))
+                # pass a copy: both edit/return a dict and must not touch original_positions
+                if args.hand_guided:
+                    final_positions = guide_pose_by_hand(bus, dict(original_positions))
+                else:
+                    final_positions = manipulate_pose(bus, dict(original_positions))
                 print("Final Positions")
                 for p in final_positions:
                     print(p, final_positions[p])
@@ -282,18 +285,25 @@ def main():
                 wait_for_key()
                 scanning.move_smooth({"wrist_flex":25})
                 scanning.move_smooth(BASE_CONFIGURATION, duration=1)
+                if store_data.pose_unchanged(original_positions, final_positions):
+                    print("WARNING: the final pose is the same as the start pose, the arm never moved"
+                          " (or the overwrite bug is back). This demo will NOT be saved.")
                 success = input("Success? (y/n): ").lower() == 'y'
                 if success:
                     print("Success!")
                 else:
                     print("Failure")
-                store_data.store_sample(
-                        image = frame,
-                        bbox = detection["bbox"],
-                        original_positions = original_positions,
-                        joint_positions = final_positions,
-                        success = success
-                        )
+                try:
+                    store_data.store_sample(
+                            image = frame,
+                            bbox = detection["bbox"],
+                            original_positions = original_positions,
+                            joint_positions = final_positions,
+                            success = success
+                            )
+                except (ValueError, RuntimeError, IOError) as e:
+                    # loud, but keep the session going (the arm still holds the cube below)
+                    print(f"\n!!! SAMPLE NOT SAVED: {e}\n")
                 if success:
                     print("Resetting -- Dropping Cube")
                     scanning.move_smooth(DROPPING_POSE, duration = 1)

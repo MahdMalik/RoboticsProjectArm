@@ -36,6 +36,30 @@ def upgrade_csv_header(fieldnames):
     print(f"Upgraded {CSV_FILE.name} columns: added {[f for f in fieldnames if f not in old_fields]}")
 
 
+# a real demo moves at least one joint further than this from the start pose
+MIN_DEMO_MOVE_DEG = 1.0
+
+
+def pose_unchanged(original_positions, joint_positions):
+    """True when the final pose is (nearly) the start pose: the old overwrite bug's signature,
+    where editing the pose dict in place made original_* a copy of the final pose."""
+    if original_positions is joint_positions:
+        return True
+    return all(abs(joint_positions[j] - original_positions[j]) < MIN_DEMO_MOVE_DEG
+               for j in original_positions if j in joint_positions)
+
+
+def check_csv_writable():
+    """Fail BEFORE anything is saved if the CSV is broken, so no image is left without its row."""
+    if not CSV_FILE.exists():
+        return
+    with open(CSV_FILE, newline="") as file:
+        for number, line in enumerate(file, start=1):
+            if line.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+                raise RuntimeError(f"{CSV_FILE.name} line {number} has a git conflict marker; "
+                                   f"fix the merge in that file before recording more demos.")
+
+
 def store_sample(image, bbox, original_positions, joint_positions, success):
     """
     SAVE AN IMAGE AND ITS CORRESPONDING GRASP DATA
@@ -45,6 +69,11 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
         joint_positions: dictionary of joint names and positions
         success: whether the grasp was successful
     """
+    # refuse bad samples before writing anything, so nothing half-saved is left behind
+    if pose_unchanged(original_positions, joint_positions):
+        raise ValueError("Final pose equals the start pose (the overwrite bug?), not saving this sample.")
+    check_csv_writable()
+
     sample_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     # Save image
     image_filename = f"{sample_id}.jpg"
@@ -99,6 +128,12 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
 
         writer.writerow(row)
 
-    print(f"Saved sample {sample_id}")
+    # read it back: the row must really be in the file, with start and final pose both there
+    with open(CSV_FILE, newline="") as file:
+        saved = [r for r in csv.DictReader(file) if r["sample_id"] == sample_id]
+    if len(saved) != 1:
+        raise IOError(f"Sample {sample_id} was not found in {CSV_FILE.name} after writing it.")
+    rows_total = sum(1 for _ in open(CSV_FILE)) - 1
+    print(f"Saved sample {sample_id} -> {CSV_FILE.name} (now {rows_total} rows)")
 
     return sample_id
