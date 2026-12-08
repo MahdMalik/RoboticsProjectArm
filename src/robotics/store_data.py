@@ -3,7 +3,7 @@ from pathlib import Path
 from datetime import datetime
 import cv2
 
-from vision.cube_angle import cube_angle, angle_to_csv
+from vision.cube_angle import cube_angle, angle_to_csv, ANGLE_METHOD
 
 # ------------------------
 # Directory configuration
@@ -90,6 +90,7 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
         "bbox_x2",
         "bbox_y2",
         "cube_angle",
+        "cube_angle_method",
         *[f"original_{joint}" for joint in original_positions.keys()],
         *joint_positions.keys(),
         "success"
@@ -104,6 +105,7 @@ def store_sample(image, bbox, original_positions, joint_positions, success):
         "bbox_y2": bbox[3],
         # rotation of the cube in the image, YOLO's box can't show it (see vision/cube_angle.py)
         "cube_angle": angle_to_csv(cube_angle(image, bbox)),
+        "cube_angle_method": ANGLE_METHOD,
         **{
             f"original_{joint}": position for joint, position in original_positions.items()},
         **joint_positions,

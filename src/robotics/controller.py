@@ -11,8 +11,12 @@ from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
 from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
 
-# how many grasps to try before giving up; every miss goes back to scan -> align -> approach
+# how many real grasps (arm went down and closed) to try before giving up. After a miss the
+# arm goes back to the grasp base pose and looks again: cube still in view -> grasp again
+# right there, cube gone (knocked away) -> search for it again (scan -> align -> approach)
 MAX_GRASP_ATTEMPTS = 3
+# how many times to go back to searching because the cube wasn't visible from the grasp pose
+MAX_RESEARCHES = 3
 # press p before the arm descends onto the cube (x skips it). Set False for a fully hands-off run
 # once you trust the model on this setup.
 CONFIRM_DESCEND = True
@@ -79,11 +83,13 @@ def main():
             return
         print("Arduino connected.")
         grasp_attempts = 0
+        researches = 0
         grasped = False
+        stop = False
         # ------------------------------------------------
         # 2. SCANNING / CENTERING
         # ------------------------------------------------
-        while not grasped:
+        while not grasped and not stop:
             print("\nStarting scanning and centering...")
 
             centered_pan = scanning.run_algorithm(
@@ -121,33 +127,51 @@ def main():
                 continue
 
             # ----------------
-            # 5. Grasp
+            # 5. Grasp (retry in place while the cube is still in view)
             # ----------------
-            grasp_attempts += 1
-            print(f"\nGRASP ATTEMPT {grasp_attempts}/{MAX_GRASP_ATTEMPTS}")
-            result = grasp_inference.attempt_grasp(
-                camera, policy,
-                step_mode=False,
-                confirm_descend=CONFIRM_DESCEND,
-                judge="gripper",
-                drop_on_success=False,
-            )
+            # attempt_grasp starts by moving to the grasp base pose and looking for the cube, so
+            # calling it again after a miss IS the "go back to base and check" step: it returns
+            # NO_CUBE without moving toward anything if the cube is no longer visible.
+            while True:
+                print(f"\nGRASP (attempts used {grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
+                result = grasp_inference.attempt_grasp(
+                    camera, policy,
+                    step_mode=False,
+                    confirm_descend=CONFIRM_DESCEND,
+                    judge="gripper",
+                    drop_on_success=False,
+                )
 
-            if result == grasp_inference.SUCCESS:
-                grasped = True
-                print("\nGRASP SUCCESSFUL, holding the cube")
-                break
-            if result == grasp_inference.ABORTED:
-                print("\nGRASP ABORTED by user, stopping.")
-                break
+                if result == grasp_inference.SUCCESS:
+                    grasped = True
+                    print("\nGRASP SUCCESSFUL, holding the cube")
+                    break
+                if result == grasp_inference.ABORTED:
+                    print("\nGRASP ABORTED by user, stopping.")
+                    stop = True
+                    break
+                if result == grasp_inference.NO_CUBE:
+                    researches += 1
+                    if researches > MAX_RESEARCHES:
+                        print(f"\nCUBE NOT VISIBLE, giving up after {MAX_RESEARCHES} searches.")
+                        stop = True
+                    else:
+                        print(f"\nCUBE NOT VISIBLE from the grasp pose, searching again "
+                              f"({researches}/{MAX_RESEARCHES})")
+                    break  # out to scan -> align -> approach
 
-            print("\nGRASP FAILED" if result == grasp_inference.FAILED
-                  else "\nGRASP SKIPPED: cube not visible from the grasp pose")
-            if grasp_attempts >= MAX_GRASP_ATTEMPTS:
-                print(f"Giving up after {MAX_GRASP_ATTEMPTS} grasp attempts.")
-                break
-            # back to the scanning pose and start over: the cube may have been nudged
-            scanning.move_smooth(BASE_CONFIGURATION)
+                # FAILED: the gripper closed on nothing
+                grasp_attempts += 1
+                print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
+                if grasp_attempts >= MAX_GRASP_ATTEMPTS:
+                    print(f"Giving up after {MAX_GRASP_ATTEMPTS} grasp attempts.")
+                    stop = True
+                    break
+                print("Back to the grasp base pose to look for the cube again...")
+
+            if not grasped and not stop:
+                # back to the scanning pose before searching again
+                scanning.move_smooth(BASE_CONFIGURATION)
 
         if grasped:
             # turning torque off below lets the arm go limp and drop the cube, so wait for a person

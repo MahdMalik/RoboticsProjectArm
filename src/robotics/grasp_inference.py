@@ -22,7 +22,7 @@ import store_data
 from camera.camera import Camera
 from data_collection import BASE_CONFIGURATION, DROPPING_POSE, capture_detection, get_key
 from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH, JOINTS
-from vision.cube_angle import cube_angle, angle_to_csv
+from vision.cube_angle import cube_angle, angle_to_csv, ANGLE_METHOD
 
 RESULTS_DIR = store_data.DATA_DIR / "inference"
 RESULTS_CSV = store_data.DATA_DIR / "inference_results.csv"
@@ -115,20 +115,33 @@ def log_attempt(frame, bbox, angle, predicted, commanded, success):
     image_path = RESULTS_DIR / f"{attempt_id}.jpg"
     cv2.imwrite(str(image_path), frame)
 
-    fieldnames = (["attempt_id", "image_path", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2", "cube_angle"]
+    fieldnames = (["attempt_id", "image_path", "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2",
+                   "cube_angle", "cube_angle_method"]
                   + [f"predicted_{j}" for j in JOINTS] + [f"commanded_{j}" for j in JOINTS] + ["success"])
     row = {
         "attempt_id": attempt_id,
         "image_path": str(image_path.relative_to(store_data.DATA_DIR)),
         "bbox_x1": bbox[0], "bbox_y1": bbox[1], "bbox_x2": bbox[2], "bbox_y2": bbox[3],
         "cube_angle": angle_to_csv(angle),
+        "cube_angle_method": ANGLE_METHOD,
         **{f"predicted_{j}": predicted[j] for j in JOINTS},
         **{f"commanded_{j}": commanded[j] for j in JOINTS},
         "success": success,
     }
     new_file = not RESULTS_CSV.exists() or RESULTS_CSV.stat().st_size == 0
+    if not new_file:
+        # a log written with fewer columns gets them added (empty for old rows), so new rows line up
+        with open(RESULTS_CSV, newline="") as f:
+            reader = csv.DictReader(f)
+            old_fields, old_rows = reader.fieldnames, list(reader)
+        if old_fields != fieldnames:
+            fieldnames = list(fieldnames) + [c for c in old_fields if c not in fieldnames]
+            with open(RESULTS_CSV, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
+                writer.writeheader()
+                writer.writerows(old_rows)
     with open(RESULTS_CSV, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
         if new_file:
             writer.writeheader()
         writer.writerow(row)

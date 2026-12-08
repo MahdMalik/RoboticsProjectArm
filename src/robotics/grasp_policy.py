@@ -22,11 +22,40 @@ JOINTS = [
 DEFAULT_MODEL_PATH = "src/robotics/models/grasp_policy.pt"
 
 
-def bbox_features(bbox, image_width, image_height):
+# an uncut YOLO box around the cube is this many times taller than wide (median of 62 uncut boxes
+# in grasp_data, 10-90% range 0.93-1.18, the same everywhere in the image)
+CUBE_BOX_HEIGHT_TO_WIDTH = 1.10
+
+
+def complete_bbox(bbox, image_width, image_height, ratio=CUBE_BOX_HEIGHT_TO_WIDTH):
+    """
+    YOLO box of a cube cut off by the frame edge, extended to where the whole cube would be.
+    YOLO only boxes what it sees, so a cut off cube gets a box that is too small and whose
+    center is shifted inward. The side that is NOT cut still shows the cube's real size, and
+    the cube's usual proportions give the missing side (coordinates may go past the frame).
+    Boxes that aren't cut, or are cut on two sides (a corner, nothing reliable left), are kept.
+    """
+    x1, y1, x2, y2 = bbox
+    width, height = x2 - x1, y2 - y1
+    cut_x = x1 <= 1 or x2 >= image_width - 1
+    cut_y = y1 <= 1 or y2 >= image_height - 1
+    if cut_x == cut_y:
+        return tuple(bbox)
+    if cut_x:
+        full_width = max(width, height / ratio)
+        return (x2 - full_width, y1, x2, y2) if x1 <= 1 else (x1, y1, x1 + full_width, y2)
+    full_height = max(height, width * ratio)
+    return (x1, y2 - full_height, x2, y2) if y1 <= 1 else (x1, y1, x2, y1 + full_height)
+
+
+def bbox_features(bbox, image_width, image_height, complete=False):
     """
     Box as center x, center y, width, height, each as a fraction of the image (0 to 1).
     Same information as the corners, but easier to learn from and independent of resolution.
+    complete=True first extends boxes of cut off cubes (see complete_bbox).
     """
+    if complete:
+        bbox = complete_bbox(bbox, image_width, image_height)
     x1, y1, x2, y2 = bbox
     return [
         (x1 + x2) / 2 / image_width,
@@ -72,6 +101,8 @@ class GraspPolicy:
         self.config = checkpoint["config"]
         self.use_joint_inputs = checkpoint["use_joint_inputs"]
         self.use_angle = checkpoint.get("use_angle", False)
+        # models saved before box completion existed were trained on raw YOLO boxes
+        self.complete_boxes = checkpoint.get("complete_boxes", False)
         self.image_size = checkpoint["image_size"]
         # top-down grasps keep some joints at one value, those are stored, not predicted
         self.predicted_joints = checkpoint.get("predicted_joints", JOINTS)
@@ -113,7 +144,7 @@ class GraspPolicy:
         else:
             width, height = self.image_size
 
-        features = bbox_features(bbox, width, height)
+        features = bbox_features(bbox, width, height, complete=self.complete_boxes)
         if self.use_angle:
             if cube_angle is None and frame is not None:
                 from vision.cube_angle import cube_angle as measure_angle
