@@ -4,6 +4,10 @@
 # PURPOSE:
 # define a program to collect bounding boxes
 # and grasping poses to later train a NN on
+#
+#   python src/robotics/data_collection.py          # keyboard keys move the arm (default)
+#   python src/robotics/data_collection.py false    # same, keyboard keys
+#   python src/robotics/data_collection.py true     # move the arm by hand (torque off), B/M still drive the gripper
 # -------------------------------------------
 
 # --------
@@ -12,7 +16,9 @@
 from camera.camera import Camera
 from vision.object_detection import ObjectDetector
 import scanning
+import argparse
 import sys
+import time
 import tty
 import termios
 import select
@@ -128,6 +134,75 @@ def manipulate_pose(bus, positions):
 
     return positions
 
+# joints that go limp in hand mode, the gripper stays powered and is driven with B/M
+HAND_GUIDED_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+# how often the live joint readout refreshes in hand mode
+HAND_PRINT_INTERVAL = 0.3
+
+def enable_torque_where_it_is(bus, motors):
+    """Turn torque back on without the arm jumping.
+
+    With torque off the servo keeps its old Goal_Position, so enabling torque straight away
+    would snap the joint back there at full speed. Set the goal to where it is now first."""
+    for m in motors:
+        bus.write("Goal_Position", m, bus.read("Present_Position", m))
+    for m in motors:
+        bus.write("Torque_Enable", m, 1)
+
+def guide_pose_by_hand(bus, positions):
+    """
+    Lets you move the arm by hand with torque off; the encoders keep reading positions.
+
+    Parameters:
+        bus: Connected motor bus.
+        positions: Dictionary containing current joint positions.
+
+    Returns:
+        Joint positions read from the motors when you press ENTER.
+    """
+    print("\n--- Hand-Guided Pose ---")
+    print("HOLD THE ARM: shoulder and elbow drop as soon as torque turns off.")
+    wait_for_key()
+    for m in HAND_GUIDED_JOINTS:
+        bus.write("Torque_Enable", m, 0)
+
+    print("Torque off: move the arm into the grasp pose by hand (slowly, the gears are stiff).")
+    print("B/M: Gripper")
+    print("ENTER / ESC: done, the arm holds where it is\n")
+
+    try:
+        last_print = 0.0
+        while True:
+            key = get_key()
+
+            if key in ('\r', '\n', '\x1b'):
+                break
+
+            if key in ('b', 'm'):
+                motor, direction = JOINT_KEYS[key]
+                positions[motor] += direction * STEP_SIZE
+                bus.write("Goal_Position", motor, positions[motor])
+
+            if time.perf_counter() - last_print > HAND_PRINT_INTERVAL:
+                last_print = time.perf_counter()
+                live = " | ".join(f"{m} {bus.read('Present_Position', m):7.1f}" for m in HAND_GUIDED_JOINTS)
+                print(f"\r{live}   ", end="", flush=True)
+    finally:
+        # whatever happened (even Ctrl+C), hold the arm where it is instead of letting it fall
+        enable_torque_where_it_is(bus, HAND_GUIDED_JOINTS)
+
+    final = {m: bus.read("Present_Position", m) for m in scanning.MOTORS}
+    print("\nTorque back on, arm holding. Hand-guided pose finished.")
+    return final
+
+def parse_bool(text):
+    value = text.strip().lower()
+    if value in ("true", "t", "1", "yes", "y", "hand", "manual"):
+        return True
+    if value in ("false", "f", "0", "no", "n", "keys", "keyboard"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected true or false, got '{text}'")
+
 def get_detection(frame):
     detections = detector.detect(frame)
     if not detections:
@@ -161,6 +236,12 @@ def wait_for_key(key='p'):
 # MAIN
 # -----
 def main():
+    parser = argparse.ArgumentParser(description="Collect grasp demos")
+    parser.add_argument("hand_guided", nargs="?", type=parse_bool, default=False,
+                        help="true = move the arm by hand with torque off, false = keyboard keys (default)")
+    args = parser.parse_args()
+    print(f"Control mode: {'HAND-GUIDED (torque off)' if args.hand_guided else 'KEYBOARD KEYS'}")
+
     # ----------------------------
     # 1. Connect to Camera and Arm
     # ----------------------------
