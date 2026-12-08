@@ -20,7 +20,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from grasp_policy import JOINTS, GraspMLP, bbox_features, DEFAULT_MODEL_PATH
+from grasp_policy import JOINTS, GraspMLP, bbox_features, angle_features, DEFAULT_MODEL_PATH
 from torch_device import pick_device
 
 DEFAULT_CSV = "src/robotics/grasp_data/grasps.csv"
@@ -36,9 +36,43 @@ N_BBOX_FEATURES = 4
 # ------------------------------------------------
 # DATA
 # ------------------------------------------------
-def load_rows(path, include_failures=False):
+def fill_missing_angles(path, rows, fieldnames):
+    """
+    Older demos have no cube_angle yet: measure it from their saved image and write it back
+    into the csv, so it only happens once. New demos already store it (store_data.py).
+    """
+    from vision.cube_angle import cube_angle, angle_to_csv, angle_from_csv
+    import cv2
+
+    todo = [r for r in rows if not angle_from_csv(r.get("cube_angle"))[0]]
+    if not todo:
+        return fieldnames
+    print(f"Measuring cube angle for {len(todo)} demos without one...")
+    csv_dir = Path(path).parent
+    for r in todo:
+        image = cv2.imread(str(csv_dir / r["image_path"]))
+        bbox = [float(r[f"bbox_{k}"]) for k in ("x1", "y1", "x2", "y2")]
+        r["cube_angle"] = angle_to_csv(None if image is None else cube_angle(image, bbox))
+
+    if "cube_angle" not in fieldnames:
+        fieldnames = fieldnames[:fieldnames.index("bbox_y2") + 1] + ["cube_angle"] + \
+                     fieldnames[fieldnames.index("bbox_y2") + 1:]
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+    found = sum(angle_from_csv(r["cube_angle"])[1] is not None for r in todo)
+    print(f"  found the cube in {found}/{len(todo)}, saved to {path}")
+    return fieldnames
+
+
+def load_rows(path, include_failures=False, fill_angles=True):
     with open(path, newline="") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames)
+        rows = list(reader)
+    if fill_angles:
+        fill_missing_angles(path, rows, fieldnames)
     kept = [r for r in rows if include_failures or r["success"] == "True"]
     print(f"Loaded {len(rows)} demos, using {len(kept)}"
           f"{'' if include_failures else ' successful ones'}")
@@ -79,12 +113,15 @@ def flag_outliers(rows, joints):
             print(f"  {sample_id}  {j:14s} {v:7.2f}  (typical {mid:.2f})")
 
 
-def build_tensors(rows, use_joint_inputs, joints):
+def build_tensors(rows, use_joint_inputs, joints, use_angle=False):
+    from vision.cube_angle import angle_from_csv
     width, height = IMAGE_SIZE
     xs, ys = [], []
     for r in rows:
         bbox = [float(r[f"bbox_{k}"]) for k in ("x1", "y1", "x2", "y2")]
         features = bbox_features(bbox, width, height)
+        if use_angle:
+            features += angle_features(angle_from_csv(r.get("cube_angle"))[1])
         if use_joint_inputs:
             features += [float(r[f"original_{j}"]) for j in JOINTS]
         xs.append(features)
@@ -269,6 +306,9 @@ def main():
     parser.add_argument("--include-failures", action="store_true",
                         help="also learn from demos marked unsuccessful (off by default)")
     parser.add_argument("--joint-inputs", choices=["auto", "on", "off"], default="auto")
+    parser.add_argument("--angle", choices=["auto", "on", "off"], default="auto",
+                        help="use the cube rotation measured from the image (vision/cube_angle.py). "
+                             "auto: cross validate with and without it, keep it only if it helps")
     parser.add_argument("--fixed-joints", default="",
                         help=f'joints set to their median instead of learned, e.g. "{TOP_DOWN_FIXED_JOINTS}" '
                              'for top-down grasps (default: learn all)')
@@ -278,7 +318,11 @@ def main():
     args = parser.parse_args()
 
     device = args.device or pick_device("grasp")
-    rows = load_rows(args.csv, args.include_failures)
+    # angles are always filled into the csv, so they're there once the demos make use of them
+    rows = load_rows(args.csv, args.include_failures, fill_angles=True)
+    from vision.cube_angle import angle_from_csv
+    known = sum(angle_from_csv(r.get("cube_angle"))[1] is not None for r in rows)
+    print(f"Cube angle known for {known}/{len(rows)} demos (unknown ones get a neutral value)")
 
     usable, reason = joint_inputs_usable(rows)
     use_joint_inputs = {"auto": usable, "on": True, "off": False}[args.joint_inputs]
@@ -295,10 +339,11 @@ def main():
         print("Fixed (top down): " + ", ".join(f"{j}={v:.2f}" for j, v in fixed_values.items()))
     flag_outliers(rows, JOINTS)
 
-    x, y = build_tensors(rows, use_joint_inputs, predicted)
     fixed_y = torch.tensor([[float(r[j]) for j in fixed] for r in rows], dtype=torch.float32).reshape(len(rows), len(fixed))
-    x, y, fixed_y = x.to(device), y.to(device), fixed_y.to(device)
-    n = x.shape[0]
+    y = build_tensors(rows, use_joint_inputs, predicted)[1].to(device)
+    fixed_y = fixed_y.to(device)
+    inputs = {flag: build_tensors(rows, use_joint_inputs, predicted, flag)[0].to(device) for flag in (False, True)}
+    n = y.shape[0]
     folds = max(2, min(args.folds, n))
 
     config = auto_config(int(n * (folds - 1) / folds))
@@ -311,8 +356,22 @@ def main():
     print(f"Settings for {n} demos: " + ", ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
                                                    for k, v in config.items()))
 
-    print(f"\n{folds}-fold cross validation:")
-    cv = cross_validate(x, y, config, device, folds, args.seed, fixed_y)
+    if args.angle == "auto":
+        results = {}
+        for flag in (False, True):
+            print(f"\n{folds}-fold cross validation, cube angle {'ON' if flag else 'OFF'}:")
+            results[flag] = cross_validate(inputs[flag], y, config, device, folds, args.seed, fixed_y)
+        err_off, err_on = (results[f]["mlp_val"].mean().item() for f in (False, True))
+        # must clearly win, a tie is noise and the simpler model is safer
+        use_angle = err_on < err_off * 0.97
+        print(f"\nCube angle: held-out error {err_on:.2f} with vs {err_off:.2f} without -> "
+              f"{'ON' if use_angle else 'OFF (not helping with these demos yet)'}")
+        cv = results[use_angle]
+    else:
+        use_angle = args.angle == "on"
+        print(f"\n{folds}-fold cross validation, cube angle {'ON' if use_angle else 'OFF'}:")
+        cv = cross_validate(inputs[use_angle], y, config, device, folds, args.seed, fixed_y)
+    x = inputs[use_angle]
     report(cv, predicted, fixed)
 
     final_epochs = int(statistics.median(cv["best_epochs"]))
@@ -326,6 +385,7 @@ def main():
         "config": config,
         "stats": {k: v.cpu().tolist() for k, v in stats.items()},
         "use_joint_inputs": use_joint_inputs,
+        "use_angle": use_angle,
         "n_inputs": x.shape[1],
         "predicted_joints": predicted,
         "fixed_joints": fixed_values,
@@ -333,6 +393,8 @@ def main():
         "n_samples": n,
         "epochs": final_epochs,
         "cv_error_deg": {j: float(e) for j, e in zip(predicted, cv["mlp_val"])},
+        # range each joint had in the demos, inference keeps predictions inside it
+        "joint_ranges": {j: [min(float(r[j]) for r in rows), max(float(r[j]) for r in rows)] for j in JOINTS},
     }, args.out)
     print(f"Saved {args.out}")
 
