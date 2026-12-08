@@ -7,7 +7,7 @@
 #
 #   python src/robotics/data_collection.py          # keyboard keys move the arm (default)
 #   python src/robotics/data_collection.py false    # same, keyboard keys
-#   python src/robotics/data_collection.py true     # move the arm by hand (torque off), B/M still drive the gripper
+#   python src/robotics/data_collection.py true     # move the whole arm AND the gripper by hand (torque off)
 # -------------------------------------------
 
 # --------
@@ -134,8 +134,8 @@ def manipulate_pose(bus, positions):
 
     return positions
 
-# joints that go limp in hand mode, the gripper stays powered and is driven with B/M
-HAND_GUIDED_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+# joints that go limp in hand mode: all of them, the gripper opening is set by hand too
+HAND_GUIDED_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
 # how often the live joint readout refreshes in hand mode
 HAND_PRINT_INTERVAL = 0.3
 
@@ -166,8 +166,8 @@ def guide_pose_by_hand(bus, positions):
     for m in HAND_GUIDED_JOINTS:
         bus.write("Torque_Enable", m, 0)
 
-    print("Torque off: move the arm into the grasp pose by hand (slowly, the gears are stiff).")
-    print("B/M: Gripper")
+    print("Torque off: move the arm into the grasp pose and open the gripper by hand"
+          " (slowly, the gears are stiff).")
     print("ENTER / ESC: done, the arm holds where it is\n")
 
     try:
@@ -177,11 +177,6 @@ def guide_pose_by_hand(bus, positions):
 
             if key in ('\r', '\n', '\x1b'):
                 break
-
-            if key in ('b', 'm'):
-                motor, direction = JOINT_KEYS[key]
-                positions[motor] += direction * STEP_SIZE
-                bus.write("Goal_Position", motor, positions[motor])
 
             if time.perf_counter() - last_print > HAND_PRINT_INTERVAL:
                 last_print = time.perf_counter()
