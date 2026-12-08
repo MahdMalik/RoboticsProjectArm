@@ -327,9 +327,10 @@ def main():
     parser.add_argument("--include-failures", action="store_true",
                         help="also learn from demos marked unsuccessful (off by default)")
     parser.add_argument("--joint-inputs", choices=["auto", "on", "off"], default="auto")
-    parser.add_argument("--angle", choices=["auto", "on", "off"], default="auto",
-                        help="use the cube rotation measured from the image (vision/cube_angle.py). "
-                             "auto: cross validate with and without it, keep it only if it helps")
+    parser.add_argument("--angle", choices=["auto", "on", "off"], default="on",
+                        help="use the cube rotation measured from the image (vision/cube_angle.py) as a "
+                             "model input (default on). auto: cross validate with and without it, "
+                             "keep it only if it helps")
     parser.add_argument("--complete-boxes", choices=["auto", "on", "off"], default="auto",
                         help="extend YOLO boxes of cubes cut off by the frame edge to the whole cube "
                              "(grasp_policy.complete_bbox). auto: keep it only if it helps")
