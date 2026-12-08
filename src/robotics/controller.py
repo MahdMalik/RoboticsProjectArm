@@ -77,7 +77,8 @@ def main():
         print(f"Original shoulder pan: {original_pan:.2f}°")
 
         # one rover connection for the whole run, opening the port reboots the Arduino
-        comm = ArduinoComm(BAUD_RATE, PORT)
+        # PORT None = find the Arduino automatically, never picking the arm's servo bus port
+        comm = ArduinoComm(BAUD_RATE, PORT, exclude_ports=[scanning.PORT])
         if not comm.Handshake():
             print("Error: Arduino did not respond to handshake.")
             return

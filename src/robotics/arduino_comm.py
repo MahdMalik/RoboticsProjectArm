@@ -3,10 +3,24 @@ import sys
 import time
 from enum import IntEnum
 
+import os
+
 import serial
+from serial.tools import list_ports
 
 BAUD_RATE = 115200
-PORT = "/dev/ttyUSB0"
+# None = find the Arduino automatically (find_arduino_port), or set a fixed one like "/dev/ttyUSB0"
+PORT = None
+# USB ids (vendor, product) of boards that are the rover's Arduino. The ELEGOO UNO uses a CH340.
+ARDUINO_USB_IDS = {
+    (0x1A86, 0x7523),  # CH340 (ELEGOO UNO R3 and most clones)
+    (0x1A86, 0x5523),  # CH341
+    (0x0403, 0x6001),  # FTDI FT232
+    (0x10C4, 0xEA60),  # CP2102
+}
+ARDUINO_VENDORS = {0x2341, 0x2A03}  # genuine Arduino boards, any product
+# never the rover: the SO-100 arm's servo board (CH343, shows up as /dev/ttyACM*)
+NOT_ARDUINO_USB_IDS = {(0x1A86, 0x55D3)}
 DEFAULT_WAIT = 1
 # longest bounded move at half speed: 255 cm x 80 ms = 20.4 s, a 180 turn caps at 7.6 s
 BOUNDED_WAIT = 25
@@ -71,9 +85,44 @@ class Step:
             raise ValueError("amount must be 1 to " + str(limit) + " for " + self.kind)
 
 
+def _same_device(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def find_arduino_port(exclude=()):
+    """
+    The serial port the rover's Arduino is on. Picks a known Arduino USB chip first, then any
+    other USB serial port. Ports in `exclude` (e.g. the arm's servo bus) are never picked.
+    """
+    candidates = []
+    for p in list_ports.comports():
+        if any(_same_device(p.device, e) for e in exclude):
+            continue
+        ids = (p.vid, p.pid)
+        if p.vid is None or ids in NOT_ARDUINO_USB_IDS:
+            continue  # not a USB serial device (built-in UARTs), or the arm's board
+        known = ids in ARDUINO_USB_IDS or p.vid in ARDUINO_VENDORS
+        candidates.append((0 if known else 1, p.device, p.description))
+    if not candidates:
+        raise RuntimeError(
+            "Couldn't find the rover's Arduino on any USB serial port"
+            + (f" (skipped {', '.join(exclude)})" if exclude else "") + ".\n"
+            "  - check the USB cable is plugged in and the rover is on\n"
+            "  - run `sudo dmesg | tail` after plugging it in: if it says the ch341 device was "
+            "claimed by 'brltty' or disconnected right away, run `sudo apt remove brltty` and replug")
+    candidates.sort()
+    _, device, description = candidates[0]
+    others = [c[1] for c in candidates[1:]]
+    print(f"Arduino port: {device} ({description})" + (f", also saw {others}" if others else ""))
+    return device
+
+
 class ArduinoComm:
-    def __init__(self, baud_rate, port, min_replan_seconds=MIN_REPLAN_SECONDS):
+    def __init__(self, baud_rate, port=None, min_replan_seconds=MIN_REPLAN_SECONDS, exclude_ports=()):
+        """port None = find it automatically, skipping exclude_ports (e.g. the arm's port)."""
         self.baud_rate = baud_rate
+        if port is None:
+            port = find_arduino_port(exclude_ports)
         self.port = port
         self.arduino = serial.Serial(port=port, baudrate=baud_rate, timeout=DEFAULT_WAIT, write_timeout=1)
         self.RECEIVED_PACKET_SIZE = 2

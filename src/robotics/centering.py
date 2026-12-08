@@ -1,6 +1,6 @@
 from arduino_comm import ArduinoComm, Step
 
-comm = ArduinoComm(115200, "/dev/ttyUSB0")
+comm = ArduinoComm(115200, None, exclude_ports=["/dev/ttyACM0"])  # None = find the port automatically
 
 try:
     comm.Forward(20)
