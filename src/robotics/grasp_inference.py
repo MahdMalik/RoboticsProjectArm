@@ -33,8 +33,8 @@ GRIPPER_CLOSED = 50.0
 # open at least this wide before going down, wider than the model's guess if needed
 GRIPPER_MIN_OPEN = 80.0
 # how the arm gets from the base pose to the grasp pose:
-#   "direct": every joint moves straight to the predicted grasp pose in one smooth move
-#             (like the hand-guided demos: base pose -> final pose), and back to base after
+#   "direct": pan toward the cube first, then every joint moves straight to the predicted grasp
+#             pose in one smooth move (like the hand-guided demos), and back to base after
 #   "hover":  first a pose above the cube, then straight down, then back up the same way
 APPROACH = "direct"
 # hover pose: shoulder_lift held back this many degrees toward the base pose, so the arm
@@ -278,7 +278,12 @@ def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", 
     print("Grasp pose: " + ", ".join(f"{j} {target[j]:.1f}" for j in JOINTS) + f"  ({approach} approach)")
 
     if approach == "direct":
-        # ---- 1. straight to the grasp pose, all joints at once (the move that can hit the table) ----
+        # ---- 1. pan toward the cube, arm still up ----
+        if not ask("Next: pan toward the cube.", step_mode):
+            return ABORTED
+        scanning.move_smooth({"shoulder_pan": target["shoulder_pan"]}, duration=MOVE_DURATION)
+
+        # ---- 2. straight to the grasp pose, all other joints at once (the move that can hit the table) ----
         if not ask("Next: move straight to the grasp pose.", step_mode, always=confirm_descend):
             return ABORTED
         scanning.move_smooth({j: target[j] for j in JOINTS}, duration=DESCEND_DURATION)
