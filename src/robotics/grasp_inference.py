@@ -1,7 +1,8 @@
 # -------------------------------------------
 # grasp_inference.py
 # Same setup as data_collection.py, but the trained grasp model picks the pose:
-#   base pose -> see the cube -> predict grasp joints -> hover -> descend -> close gripper -> lift
+#   base pose -> see the cube -> predict grasp joints -> straight to the grasp pose (or hover ->
+#   descend, APPROACH = "hover") -> close gripper -> back to base
 # Every attempt is logged to grasp_data/inference_results.csv so you get a real success rate.
 #
 #   python src/robotics/grasp_inference.py              # asks before every move (start with this)
@@ -31,6 +32,11 @@ RESULTS_CSV = store_data.DATA_DIR / "inference_results.csv"
 GRIPPER_CLOSED = 50.0
 # open at least this wide before going down, wider than the model's guess if needed
 GRIPPER_MIN_OPEN = 80.0
+# how the arm gets from the base pose to the grasp pose:
+#   "direct": every joint moves straight to the predicted grasp pose in one smooth move
+#             (like the hand-guided demos: base pose -> final pose), and back to base after
+#   "hover":  first a pose above the cube, then straight down, then back up the same way
+APPROACH = "direct"
 # hover pose: shoulder_lift held back this many degrees toward the base pose, so the arm
 # arrives above the cube and then comes straight down instead of sweeping in low
 HOVER_LIFT_DEG = 10.0
@@ -237,15 +243,20 @@ def gripper_holds_something():
     return held
 
 
-def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", drop_on_success=True):
+def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", drop_on_success=True,
+                  approach=None):
     """One grasp from the data-collection base pose.
 
     step_mode       ask before every move
-    confirm_descend ask before the descend even when step_mode is off
+    confirm_descend ask before the move down to the cube even when step_mode is off
     judge           "ask" = a person types y/n, "gripper" = decide from the gripper position
     drop_on_success put the cube down at DROPPING_POSE, otherwise keep holding it
+    approach        "direct" or "hover" (see APPROACH, which is the default)
 
     Returns SUCCESS, FAILED, NO_CUBE or ABORTED. SUCCESS and FAILED are logged."""
+    approach = approach or APPROACH
+    if approach not in ("direct", "hover"):
+        raise ValueError(f'approach must be "direct" or "hover", got {approach!r}')
     limit_gripper_torque()
     scanning.move_smooth(BASE_CONFIGURATION, duration=MOVE_DURATION)
 
@@ -264,36 +275,43 @@ def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", 
     target = clamp_to_demos(predicted, policy)
     target["gripper"] = max(target["gripper"], GRIPPER_MIN_OPEN)
     hover = hover_pose(target)
-    print("Grasp pose: " + ", ".join(f"{j} {target[j]:.1f}" for j in JOINTS))
+    print("Grasp pose: " + ", ".join(f"{j} {target[j]:.1f}" for j in JOINTS) + f"  ({approach} approach)")
 
-    # ---- 1. turn toward the cube and open, arm still up ----
-    if not ask("Next: pan / roll toward the cube and open the gripper.", step_mode):
-        return ABORTED
-    scanning.move_smooth({j: target[j] for j in ("shoulder_pan", "wrist_roll", "gripper")},
-                         duration=MOVE_DURATION)
+    if approach == "direct":
+        # ---- 1. straight to the grasp pose, all joints at once (the move that can hit the table) ----
+        if not ask("Next: move straight to the grasp pose.", step_mode, always=confirm_descend):
+            return ABORTED
+        scanning.move_smooth({j: target[j] for j in JOINTS}, duration=DESCEND_DURATION)
+    else:
+        # ---- 1. turn toward the cube and open, arm still up ----
+        if not ask("Next: pan / roll toward the cube and open the gripper.", step_mode):
+            return ABORTED
+        scanning.move_smooth({j: target[j] for j in ("shoulder_pan", "wrist_roll", "gripper")},
+                             duration=MOVE_DURATION)
 
-    # ---- 2. hover above it ----
-    if not ask("Next: move to the hover pose above the cube.", step_mode):
-        return ABORTED
-    scanning.move_smooth({j: hover[j] for j in ("shoulder_lift", "elbow_flex", "wrist_flex")},
-                         duration=MOVE_DURATION)
+        # ---- 2. hover above it ----
+        if not ask("Next: move to the hover pose above the cube.", step_mode):
+            return ABORTED
+        scanning.move_smooth({j: hover[j] for j in ("shoulder_lift", "elbow_flex", "wrist_flex")},
+                             duration=MOVE_DURATION)
 
-    # ---- 3. descend (the move that can hit the table) ----
-    if not ask("Next: descend onto the cube.", step_mode, always=confirm_descend):
-        return ABORTED
-    scanning.move_smooth({"shoulder_lift": target["shoulder_lift"]}, duration=DESCEND_DURATION)
+        # ---- 3. descend (the move that can hit the table) ----
+        if not ask("Next: descend onto the cube.", step_mode, always=confirm_descend):
+            return ABORTED
+        scanning.move_smooth({"shoulder_lift": target["shoulder_lift"]}, duration=DESCEND_DURATION)
 
-    # ---- 4. grasp ----
+    # ---- grasp ----
     if not ask("Next: close the gripper.", step_mode):
         return ABORTED
     print("Closing gripper...")
     close_gripper()
 
-    # ---- 5. lift back up ----
+    # ---- lift back up ----
     print("Lifting...")
-    scanning.move_smooth({"shoulder_lift": hover["shoulder_lift"]}, duration=DESCEND_DURATION)
+    if approach == "hover":
+        scanning.move_smooth({"shoulder_lift": hover["shoulder_lift"]}, duration=DESCEND_DURATION)
     scanning.move_smooth({j: v for j, v in BASE_CONFIGURATION.items() if j != "gripper"},
-                         duration=MOVE_DURATION)
+                         duration=DESCEND_DURATION if approach == "direct" else MOVE_DURATION)
 
     if judge == "gripper":
         success = gripper_holds_something()
@@ -318,7 +336,9 @@ def main():
     parser = argparse.ArgumentParser(description="Run the trained grasp model on the arm")
     parser.add_argument("--model", default=DEFAULT_MODEL_PATH)
     parser.add_argument("--no-step", action="store_true",
-                        help="don't ask before every move (it still asks before descending)")
+                        help="don't ask before every move (it still asks before going down to the cube)")
+    parser.add_argument("--approach", choices=["direct", "hover"], default=APPROACH,
+                        help="direct: straight to the grasp pose; hover: above the cube first, then down")
     args = parser.parse_args()
     step_mode = not args.no_step
 
@@ -341,7 +361,7 @@ def main():
             if not ask("Ready to try a grasp?", step_mode, always=True):
                 break
             try:
-                attempt_grasp(camera, policy, step_mode)
+                attempt_grasp(camera, policy, step_mode, approach=args.approach)
             finally:
                 # whatever happened, leave the arm in a known safe pose
                 scanning.move_smooth({j: v for j, v in BASE_CONFIGURATION.items() if j != "gripper"},
