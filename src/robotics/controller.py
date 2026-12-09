@@ -8,6 +8,8 @@ import scanning
 import align_robot
 import approach
 import grasp_inference
+import os
+os.environ.setdefault("YOLO_OFFLINE", "true")
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
