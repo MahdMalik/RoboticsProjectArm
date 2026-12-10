@@ -113,10 +113,10 @@ ANGLE_INCREMENT = 5
 ANGLE_TOLERANCE = 2.5
 
 
-def next_wrist_angle(current_angle):
+def next_wrist_angle(current_angle, target=TARGET_ANGLE):
     """Next look-down angle, on a 5 degree grid (46.3 -> 50, not 51.3)."""
     step = (current_angle + ANGLE_TOLERANCE) // ANGLE_INCREMENT * ANGLE_INCREMENT + ANGLE_INCREMENT
-    return min(step, TARGET_ANGLE)
+    return min(step, target)
 
 
 def look_down_to(angle):
@@ -132,8 +132,9 @@ def box_center(detection):
     return (x1 + x2) / 2, (y1 + y2) / 2
 
 
-def wrist_all_the_way_down(angle):
-    return angle >= TARGET_ANGLE - ANGLE_TOLERANCE
+def wrist_all_the_way_down(angle, target=TARGET_ANGLE):
+    """target: the lowest the wrist goes for this object (run_algorithm's target_angle)."""
+    return angle >= target - ANGLE_TOLERANCE
 
 
 # event names from drive_watching
@@ -145,6 +146,8 @@ BLIND = "blind"  # the tracker stopped delivering frames, never drive without th
 
 # one tracker (and one thread) for the whole run, so its slow warm-up happens only once
 _tracker = None
+# class the tracker looks for, set by run_algorithm (0 = cube, 1 = the return target)
+_watch_class_id = 0
 
 
 def get_tracker(camera):
@@ -152,7 +155,8 @@ def get_tracker(camera):
     global _tracker
     if _tracker is None or _tracker.camera is not camera or _tracker.error is not None:
         close_tracker()
-        _tracker = CubeTracker(camera, get_detection)
+        # looks for whichever object the running approach is after (_watch_class_id)
+        _tracker = CubeTracker(camera, lambda frame: get_detection(frame, _watch_class_id))
     if not _tracker.wait_ready(TRACKER_READY_SECONDS):
         raise RuntimeError("cube tracker didn't warm up in time")
     if _tracker.error is not None:
@@ -246,6 +250,8 @@ def run_algorithm(camera, comm=None, class_id = 0):
     own_comm = comm is None
     if own_comm:
         comm = ArduinoComm(BAUD_RATE, PORT)
+    global _watch_class_id
+    _watch_class_id = class_id
     tracker = get_tracker(camera)
     try:
         if own_comm:
@@ -270,12 +276,9 @@ def run_algorithm(camera, comm=None, class_id = 0):
             # 2. LOST: look further down, or back up
             # -----------------------------------------
             if detection is None:
-                if current_angle >= target_angle - ANGLE_TOLERANCE:
-                    print("Unable to obtain a suitable detection at maximum wrist angle.")
-                    break
-                elif not wrist_all_the_way_down(current_angle):
+                if not wrist_all_the_way_down(current_angle, target_angle):
                     print("Object not visible. Looking further down.")
-                    current_angle = look_down_to(next_wrist_angle(current_angle))
+                    current_angle = look_down_to(next_wrist_angle(current_angle, target_angle))
                     continue
                 # wrist already down: if it was last seen low it went under the camera
                 if last_seen_y is not None and last_seen_y >= LOW_Y and backups < MAX_BACKUPS:
@@ -317,10 +320,10 @@ def run_algorithm(camera, comm=None, class_id = 0):
             # -----------------------------------------
             cy = box_center(detection)[1] / height
             print(f"Wrist {current_angle:.1f} deg, box center at {100 * cy:.0f}% of the image height")
-            if not wrist_all_the_way_down(current_angle):
+            if not wrist_all_the_way_down(current_angle, target_angle):
                 if cy >= LOW_Y:
                     print("Object is low in the image. Looking further down.")
-                    current_angle = look_down_to(next_wrist_angle(current_angle))
+                    current_angle = look_down_to(next_wrist_angle(current_angle, target_angle))
                     continue
                 drive_stop_y = LOW_Y
             else:

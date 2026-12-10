@@ -140,7 +140,7 @@ def main():
         researches = 0
         grasped = False
         stop = False
-        centered_pan
+        centered_pan = 0.0
         # ------------------------------------------------
         # 2. SCANNING / CENTERING
         # ------------------------------------------------
@@ -263,14 +263,14 @@ def main():
             scanning.move_smooth({"shoulder_pan": 0.0})
 
             if abs(return_pan) >= 1:
-                return_aligned = align_robot.run_algorithm(camera, centered_pan, comm, 1)
+                return_aligned = align_robot.run_algorithm(camera, return_pan, comm, 1)
             else:
                 return_aligned = True
             if return_aligned:
                 print("\nROBOT ALIGNMENT COMPLETE")
             else:
                 print("\nROBOT ALIGNMENT FAILED")
-            in_return_range = approach.run_algorithm(camera, comm)
+            in_return_range = approach.run_algorithm(camera, comm, 1)
             if in_return_range:
                 print("\nAPPROACH SUCCESSFUL")
             else:

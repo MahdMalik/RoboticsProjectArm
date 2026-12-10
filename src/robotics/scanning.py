@@ -572,7 +572,7 @@ def run_algorithm(camera, original_pan, class_id = 0):
 
         if not found:
 
-            detection, image_center, current_pan, direction = scanning(camera, class_id)
+            detection, image_center, current_pan, direction, _vertical_direction = scanning(camera, class_id)
 
             if detection is None:
                 continue
