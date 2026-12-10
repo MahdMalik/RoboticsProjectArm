@@ -576,9 +576,10 @@ def run_algorithm(camera, original_pan, class_id = 0):
 
             detection, image_center, current_pan, direction, _vertical_direction = scanning(camera, class_id)
 
+            # get_detection already keeps only class_id's boxes. (A check `detection != class_id`
+            # used to be here: a dict never equals a number, so every find was thrown away and
+            # the scan restarted forever.)
             if detection is None:
-                continue
-            if detection != class_id:
                 continue
 
             found = True
