@@ -11,6 +11,10 @@ import time
 # YOLO), setting them after that is too late. vision/object_detection.py sets them too.
 os.environ.setdefault("YOLO_OFFLINE", "true")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# this PyTorch has no ready-made GPU code for the Orin (compute capability 8.7, see the warning at
+# startup), so CUDA compiles it on the fly at startup (the 10 s in the YOLO warm-up) and caches
+# the result on disk. A bigger cache (4 GB) so it isn't thrown out and recompiled every run.
+os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
 
 # ---- startup timing: find what makes startup slow ----
 # every step prints how long since the program started. If startup is still going after
@@ -110,6 +114,10 @@ def main():
         startup_step("opening camera...")
         camera = Camera()
         print("Camera connected.")
+        # start the approach's cube tracker now: its first YOLO run on its own thread is slow
+        # (seconds), better here than with the rover already moving
+        startup_step("warming up the cube tracker thread...")
+        approach.get_tracker(camera)
 
         original_pan = scanning.bus.read(
             "Present_Position",
@@ -245,6 +253,11 @@ def main():
     finally:
         faulthandler.cancel_dump_traceback_later()
 
+        # the tracker thread reads the camera, stop it first
+        try:
+            approach.close_tracker()
+        except Exception as e:
+            print(f"WARNING: couldn't stop the cube tracker ({e}).")
         if camera is not None:
             camera.release()
         if comm is not None:

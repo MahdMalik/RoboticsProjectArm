@@ -12,6 +12,10 @@
 #   event = tracker.wait_event(1.0) # None = nothing happened in that second
 #   tracker.pause()                 # stop watching, safe to use the detector from this thread
 #   tracker.close()
+#
+# Make ONE tracker and keep it for the whole run (approach.get_tracker does). The first YOLO call
+# on a new thread is slow (2.4 s seen on the Jetson: CUDA/cuDNN set themselves up per thread),
+# so the thread warms the model up once when it starts, before anyone can watch with it.
 # -----------------------
 import queue
 import threading
@@ -50,6 +54,8 @@ class CubeTracker:
         self.last_seen = None           # newest Observation that had the cube
         self.error = None               # exception that killed the thread, re-raised by wait_event
         self.frames = 0                 # frames processed since watch(), for the timing printout
+        self.last_update = 0.0          # time.time() the newest observation finished
+        self.ready = threading.Event()  # set once the warm-up detection on this thread is done
 
         self._check = None
         self._misses = 0
@@ -100,8 +106,18 @@ class CubeTracker:
         self._thread.join(timeout=2.0)
 
     # ---- the thread ----
+    def wait_ready(self, timeout):
+        """True once the tracker thread has done its warm-up detection."""
+        return self.ready.wait(timeout)
+
     def _run(self):
         try:
+            # warm-up: the first detection on this thread is slow, do it now, standing still
+            started = time.time()
+            with self._busy:
+                self.detect(self.camera.get_frame(timeout=FRAME_WAIT_SECONDS * 5))
+            print(f"[tracker] warmed up in {time.time() - started:.1f} s")
+            self.ready.set()
             while not self._closed:
                 if not self._active.wait(timeout=0.2):
                     continue
@@ -124,6 +140,7 @@ class CubeTracker:
                     if detection is not None:
                         self.last_seen = obs
                     self.frames += 1
+                    self.last_update = time.time()
                     if not self._active.is_set():
                         continue  # paused while this frame was being processed: no events
                     event = self._check(obs)
@@ -133,5 +150,6 @@ class CubeTracker:
                         self._events.put(event)
         except Exception as e:  # surfaced to the mover by wait_event
             self.error = e
+            self.ready.set()  # don't leave anyone waiting for a thread that died
             self._active.clear()
             self._events.put("error")

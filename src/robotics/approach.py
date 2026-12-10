@@ -41,6 +41,14 @@ KEEPALIVE_SECONDS = 1.0
 MAX_DRIVE_SECONDS = 8.0
 # overall cap on stop -> look -> act rounds, so a confused approach can't run forever
 MAX_ROUNDS = 40
+# never drive blind: no new tracker frame for this long while driving -> stop and look again.
+# (The first run drove 2.6 s on a single 2.4 s YOLO call and ran over the cube.) At ~85 ms per
+# frame this only trips when YOLO really stalls
+MAX_BLIND_SECONDS = 0.4
+# how often the driving loop checks for events / blindness
+DRIVE_POLL_SECONDS = 0.05
+# first startup of the tracker thread (warm-up detection), see cube_tracker.py
+TRACKER_READY_SECONDS = 15.0
 
 # -----------------
 # HELPER FUNCTIONS
@@ -100,6 +108,31 @@ LOST = "lost"
 OFF_CENTER = "off_center"
 LOW = "low"
 TIMEOUT = "timeout"
+BLIND = "blind"  # the tracker stopped delivering frames, never drive without them
+
+# one tracker (and one thread) for the whole run, so its slow warm-up happens only once
+_tracker = None
+
+
+def get_tracker(camera):
+    """The shared CubeTracker, started (and warmed up) on first use."""
+    global _tracker
+    if _tracker is None or _tracker.camera is not camera or _tracker.error is not None:
+        close_tracker()
+        _tracker = CubeTracker(camera, get_detection)
+    if not _tracker.wait_ready(TRACKER_READY_SECONDS):
+        raise RuntimeError("cube tracker didn't warm up in time")
+    if _tracker.error is not None:
+        raise RuntimeError(f"cube tracker crashed: {_tracker.error!r}") from _tracker.error
+    return _tracker
+
+
+def close_tracker():
+    """Stop the tracker thread. Call before releasing the camera (controller.py does)."""
+    global _tracker
+    if _tracker is not None:
+        _tracker.close()
+        _tracker = None
 
 
 def drive_watching(comm, tracker):
@@ -118,22 +151,39 @@ def drive_watching(comm, tracker):
         return None
 
     tracker.watch(check)
+    # wait for the tracker's first frame BEFORE moving: if it's slow, the rover waits, not drives
+    first = None
+    deadline = time.time() + MAX_BLIND_SECONDS * 5
+    while first is None and tracker.frames == 0 and time.time() < deadline:
+        first = tracker.wait_event(DRIVE_POLL_SECONDS)
+    if first is not None or tracker.frames == 0:
+        tracker.pause()
+        event = first if first is not None else BLIND
+        print(f"Not driving: {event} before the first move")
+        return event
     started = time.time()
+    last_keepalive = started
     event = TIMEOUT
     try:
         comm.Forward(0)  # 0 = run until Stop
         while True:
-            got = tracker.wait_event(KEEPALIVE_SECONDS)
+            got = tracker.wait_event(DRIVE_POLL_SECONDS)
+            now = time.time()
             if got is not None:
                 event = got
                 break
-            if time.time() - started > MAX_DRIVE_SECONDS:
+            if now - tracker.last_update > MAX_BLIND_SECONDS:
+                event = BLIND
                 break
-            comm.Forward(0)  # keep-alive
+            if now - started > MAX_DRIVE_SECONDS:
+                break
+            if now - last_keepalive >= KEEPALIVE_SECONDS:
+                comm.Forward(0)  # keep-alive
+                last_keepalive = now
     finally:
         comm.Stop()
+        seconds = time.time() - started
         tracker.pause()
-    seconds = time.time() - started
     print(f"Drove {seconds:.1f} s, stopped: {event} "
           f"(tracker {tracker.frames} frames, {tracker.fps():.1f} fps)")
     return event
@@ -158,7 +208,7 @@ def run_algorithm(camera, comm=None):
     own_comm = comm is None
     if own_comm:
         comm = ArduinoComm(BAUD_RATE, PORT)
-    tracker = CubeTracker(camera, get_detection)
+    tracker = get_tracker(camera)
     try:
         if own_comm:
             if not comm.Handshake():
@@ -251,7 +301,7 @@ def run_algorithm(camera, comm=None):
 
         print("Approach algorithm finished.")
     finally:
-        tracker.close()
+        tracker.pause()
         comm.Stop()
         if own_comm:
             comm.Cleanup()
