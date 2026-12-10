@@ -1,6 +1,12 @@
+import os
+# Ultralytics checks whether it's online (and sends usage stats) when it loads. With Wi-Fi up but
+# no internet (hotspot mode) every check hangs until a timeout. These must be set BEFORE the
+# ultralytics import below, and living here covers every script that uses the detector.
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 from ultralytics import YOLO
 import cv2
-import os
 import time
 from datetime import datetime
 
