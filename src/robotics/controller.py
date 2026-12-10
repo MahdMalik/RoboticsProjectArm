@@ -38,11 +38,14 @@ from camera.camera import Camera
 from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
 startup_step("imports done")
 
-# how many real grasps (arm went down and closed) to try before giving up. After a miss the
-# arm goes back to the grasp base pose and looks again: cube still in view -> grasp again
-# right there, cube gone (knocked away) -> search for it again (scan -> align -> approach)
+# how many real grasps (arm went down and closed) to try in ONE visit to the grasp state. After a
+# miss the arm goes back to the grasp base pose and looks again: cube still in view -> grasp
+# again right there, cube gone (knocked away) -> search for it again (scan -> align -> approach).
+# All misses used up -> also search again. The count starts over every time the grasp state is
+# entered, so each fresh approach gets the full number of tries.
 MAX_GRASP_ATTEMPTS = 10
-# how many times to go back to searching because the cube wasn't visible from the grasp pose
+# how many times to go back to searching from the grasp state (cube not visible from the grasp
+# pose, or MAX_GRASP_ATTEMPTS misses in a row) before giving up on the whole run
 MAX_RESEARCHES = 3
 # True: press p before the arm descends onto the cube (x skips it). False: fully hands-off run
 CONFIRM_DESCEND = False
@@ -126,7 +129,6 @@ def main():
         print("Arduino connected.")
         faulthandler.cancel_dump_traceback_later()
         startup_step("startup done")
-        grasp_attempts = 0
         researches = 0
         grasped = False
         stop = False
@@ -176,6 +178,9 @@ def main():
             # attempt_grasp starts by moving to the grasp base pose and looking for the cube, so
             # calling it again after a miss IS the "go back to base and check" step: it returns
             # NO_CUBE without moving toward anything if the cube is no longer visible.
+            # misses are counted per visit to this state, every new approach starts from 0
+            grasp_attempts = 0
+            research = False
             while True:
                 print(f"\nGRASP (attempts used {grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
                 result = grasp_inference.attempt_grasp(
@@ -188,30 +193,37 @@ def main():
 
                 if result == grasp_inference.SUCCESS:
                     grasped = True
-                    print("\nGRASP SUCCESSFUL, holding the cube")
+                    # stop everything right away: the rover, and no more searching or grasping
+                    comm.Stop()
+                    print("\nGRASP SUCCESSFUL, holding the cube. Stopping everything.")
                     break
                 if result == grasp_inference.ABORTED:
                     print("\nGRASP ABORTED by user, stopping.")
                     stop = True
                     break
                 if result == grasp_inference.NO_CUBE:
-                    researches += 1
-                    if researches > MAX_RESEARCHES:
-                        print(f"\nCUBE NOT VISIBLE, giving up after {MAX_RESEARCHES} searches.")
-                        stop = True
-                    else:
-                        print(f"\nCUBE NOT VISIBLE from the grasp pose, searching again "
-                              f"({researches}/{MAX_RESEARCHES})")
-                    break  # out to scan -> align -> approach
+                    print("\nCUBE NOT VISIBLE from the grasp pose.")
+                    research = True
+                    break
 
                 # FAILED: the gripper closed on nothing
                 grasp_attempts += 1
-                print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
+                print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS} this visit)")
                 if grasp_attempts >= MAX_GRASP_ATTEMPTS:
-                    print(f"Giving up after {MAX_GRASP_ATTEMPTS} grasp attempts.")
-                    stop = True
+                    print(f"{MAX_GRASP_ATTEMPTS} misses in a row from here.")
+                    research = True
                     break
                 print("Back to the grasp base pose to look for the cube again...")
+
+            # leaving the grasp state to search again (scan -> align -> approach), the next
+            # visit starts with a fresh grasp_attempts count
+            if research:
+                researches += 1
+                if researches > MAX_RESEARCHES:
+                    print(f"Giving up after going back to searching {MAX_RESEARCHES} times.")
+                    stop = True
+                else:
+                    print(f"Searching for the cube again ({researches}/{MAX_RESEARCHES})")
 
             if not grasped and not stop:
                 # back to the scanning pose before searching again

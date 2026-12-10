@@ -1,7 +1,10 @@
+import time
+
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 import scanning
 import align_robot
 from camera.camera import Camera
+from cube_tracker import CubeTracker
 
 # -------------
 # CONFIGURATION
@@ -10,17 +13,34 @@ from camera.camera import Camera
 detector = scanning.detector
 # how many times one approach may stop to re-center before giving up
 MAX_REALIGNS = 5
-WRIST_ANGLE_DISTANCE = {
-    10: 50,
-    15: 40,
-    20: 30,
-    25: 25,
-    30: 20,
-    35: 15,
-    40: 10,
-    45: 5,
-    50: 0
-}
+
+# ---- continuous approach (drive while watching the cube, see cube_tracker.py) ----
+# The rover drives forward nonstop while a background thread runs YOLO on every frame. It
+# stops the moment the cube's position in the image says so:
+#   drifts left/right   -> stop, turn to re-center (align_robot), drive on
+#   reaches LOW_Y       -> stop, tilt the wrist down a step (the cube moves back up), drive on.
+#                          With the wrist all the way down this is "in range", done
+#   too far down        -> (wrist all the way down) back up a little
+#   lost                -> stop, look further down / back up (it most likely went under the camera)
+# box center height, as a fraction of the image height (0 = top), where the cube counts as "low"
+# Same line while driving and standing still: a different line would make it stop, decide to
+# drive, and stop again right away, over and over. (It coasts ~1-2 cm past it after the stop:
+# YOLO + serial + braking take ~0.1-0.2 s, the next look-down step takes care of that.)
+LOW_Y = 0.5
+# with the wrist all the way down: box center below this = overran it, back up
+TOO_CLOSE_Y = 0.85
+BACKUP_CM = 3
+MAX_BACKUPS = 4
+# while driving, how far off center (% of width) before stopping to turn. Wider than the 4% used
+# when standing still, so small wobble doesn't stop it every half second
+DRIVE_CENTER_TOLERANCE_PERCENT = 8.0
+# the Arduino stops a run-until-STOP move by itself after 5 s (safety). Resend the move this
+# often while driving, the firmware treats it as a keep-alive
+KEEPALIVE_SECONDS = 1.0
+# longest one drive may last before stopping for a fresh look anyway (about 1 m on carpet)
+MAX_DRIVE_SECONDS = 8.0
+# overall cap on stop -> look -> act rounds, so a confused approach can't run forever
+MAX_ROUNDS = 40
 
 # -----------------
 # HELPER FUNCTIONS
@@ -47,17 +67,13 @@ def capture_detection(camera):
     detection = get_detection(frame)
     return frame, detection
 
-# when the next drive would be this short or less and the wrist can still look further down,
-# tilt the wrist the rest of the way instead of driving: the last small drive overshot, the
-# cube ended up too close to grasp
-LAST_DRIVE_CM = 5
 TARGET_ANGLE = 50
 ANGLE_INCREMENT = 5
 ANGLE_TOLERANCE = 2.5
 
 
 def next_wrist_angle(current_angle):
-    """Next look-down angle, on the 5 degree grid of WRIST_ANGLE_DISTANCE (46.3 -> 50, not 51.3)."""
+    """Next look-down angle, on a 5 degree grid (46.3 -> 50, not 51.3)."""
     step = (current_angle + ANGLE_TOLERANCE) // ANGLE_INCREMENT * ANGLE_INCREMENT + ANGLE_INCREMENT
     return min(step, TARGET_ANGLE)
 
@@ -70,83 +86,122 @@ def look_down_to(angle):
     return max(scanning.read_positions()["wrist_flex"], angle - ANGLE_TOLERANCE)
 
 
-def get_minimum_distance(wrist_angle):
-    closest_angle = min(
-        WRIST_ANGLE_DISTANCE.keys(),
-        key=lambda angle: abs(angle - wrist_angle)
-    )
-
-    return WRIST_ANGLE_DISTANCE[closest_angle]
-
-IMAGE_HEIGHT = 480
-BOTTOM_THRESHOLD = 0.75  # Bottom 25% of image
-def is_detection_too_low(detection, image_height):
-
+def box_center(detection):
     x1, y1, x2, y2 = detection["bbox"]
-    print("Bounding Box")
-    print("X1: ", x1)
-    print("Y1: ", y1)
-    print("X2: ", x2)
-    print("Y2: ", y2)
+    return (x1 + x2) / 2, (y1 + y2) / 2
 
-    bbox_center_y = (y1 + y2) / 2
 
-    #return bbox_center_y >= image_height * BOTTOM_THRESHOLD
-    return bbox_center_y >= image_height/2
+def wrist_all_the_way_down(angle):
+    return angle >= TARGET_ANGLE - ANGLE_TOLERANCE
+
+
+# event names from drive_watching
+LOST = "lost"
+OFF_CENTER = "off_center"
+LOW = "low"
+TIMEOUT = "timeout"
+
+
+def drive_watching(comm, tracker):
+    """
+    Drive forward until the tracker sees something worth stopping for. Returns the event.
+    The rover is always stopped when this returns, also on an error.
+    """
+    def check(obs):
+        if obs.detection is None:
+            return LOST if obs.misses >= tracker.lost_frames else None
+        cx, cy = obs.center
+        if abs(cx - obs.width / 2) > obs.width * DRIVE_CENTER_TOLERANCE_PERCENT / 100:
+            return OFF_CENTER
+        if cy >= obs.height * LOW_Y:
+            return LOW
+        return None
+
+    tracker.watch(check)
+    started = time.time()
+    event = TIMEOUT
+    try:
+        comm.Forward(0)  # 0 = run until Stop
+        while True:
+            got = tracker.wait_event(KEEPALIVE_SECONDS)
+            if got is not None:
+                event = got
+                break
+            if time.time() - started > MAX_DRIVE_SECONDS:
+                break
+            comm.Forward(0)  # keep-alive
+    finally:
+        comm.Stop()
+        tracker.pause()
+    seconds = time.time() - started
+    print(f"Drove {seconds:.1f} s, stopped: {event} "
+          f"(tracker {tracker.frames} frames, {tracker.fps():.1f} fps)")
+    return event
+
 
 # --------------------
 # MAIN ALGORITHM
 # --------------------
 def run_algorithm(camera, comm=None):
     """
-    Drive toward the object, looking down and re-centering as it gets closer.
+    Drive toward the object while watching it, looking down and re-centering as it gets closer.
+    Every decision is made standing still on a fresh frame; the driving in between is continuous
+    and stops as soon as the cube's position in the image calls for it (drive_watching).
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
     """
     in_range = False
     realigns = 0
+    backups = 0
     # right after a re-align, trust it for one frame, otherwise an alignment that settled
     # for "close enough" after oscillating would just be retried over and over
     just_realigned = False
     own_comm = comm is None
     if own_comm:
         comm = ArduinoComm(BAUD_RATE, PORT)
+    tracker = CubeTracker(camera, get_detection)
     try:
         if own_comm:
-            # Arduino Handshake
             if not comm.Handshake():
                 print("Error: Arduino did not respond to handshake.")
                 return False
             print("handshake accepted")
-        current_config = scanning.read_positions()
-        current_angle = current_config["wrist_flex"]
+        current_angle = scanning.read_positions()["wrist_flex"]
+        # where the cube was the last time it was seen, standing still or while driving
+        last_seen_y = None
 
-        while True:
-
+        for round_number in range(1, MAX_ROUNDS + 1):
             # -----------------------------------------
-            # 1. CAPTURE IMAGE AND CHECK FOR DETECTION
+            # 1. LOOK (standing still, fresh frame)
             # -----------------------------------------
-
             frame, detection = capture_detection(camera)
+            height, width = frame.shape[:2]
+            if detection is not None:
+                last_seen_y = box_center(detection)[1] / height
 
             # -----------------------------------------
-            # 2. DETERMINE IF WE NEED TO LOOK DOWN
+            # 2. LOST: look further down, or back up
             # -----------------------------------------
             if detection is None:
-                if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE:
-                    print("Unable to obtain a suitable detection at maximum wrist angle.")
-                    break
-                else:
+                if not wrist_all_the_way_down(current_angle):
                     print("Object not visible. Looking further down.")
                     current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
+                # wrist already down: if it was last seen low it went under the camera
+                if last_seen_y is not None and last_seen_y >= LOW_Y and backups < MAX_BACKUPS:
+                    backups += 1
+                    print(f"Object lost below the image, backing up {BACKUP_CM} cm "
+                          f"({backups}/{MAX_BACKUPS})")
+                    comm.Backward(BACKUP_CM)
+                    continue
+                print("Unable to obtain a suitable detection at maximum wrist angle.")
+                break
 
             # -----------------------------------------
-            # 2b. RE-ALIGN IF THE OBJECT DRIFTED OFF CENTER
+            # 3. RE-ALIGN IF THE OBJECT IS OFF CENTER
             # -----------------------------------------
-            # this runs before every "in range" exit below, so the approach finishes on a
-            # centered frame, unless the last re-align settled for "close enough" after oscillating
-            frame_width = frame.shape[1]
-            image_center = frame_width / 2
+            # runs before every "in range" exit below, so the approach finishes on a centered
+            # frame, unless the last re-align settled for "close enough" after oscillating
+            image_center = width / 2
             if just_realigned:
                 just_realigned = False
             elif not scanning.is_centered(detection["bbox"], image_center):
@@ -154,55 +209,49 @@ def run_algorithm(camera, comm=None):
                 if realigns > MAX_REALIGNS:
                     print(f"Object still off center after {MAX_REALIGNS} re-alignments.")
                     break
-
-                x1, y1, x2, y2 = detection["bbox"]
-                error_px = (x1 + x2) / 2 - image_center
-                turn = align_robot.pixel_offset_to_degrees(error_px, frame_width)
+                error_px = box_center(detection)[0] - image_center
+                turn = align_robot.pixel_offset_to_degrees(error_px, width)
                 print(f"Object off center by {error_px:.1f}px, re-aligning "
                       f"({turn:+.1f} deg, attempt {realigns}/{MAX_REALIGNS})")
-
                 if not align_robot.run_algorithm(camera, turn, comm):
                     print("Re-alignment failed.")
                     break
                 just_realigned = True
-                # look again from the new heading before deciding to drive
                 continue
 
-            if is_detection_too_low(detection, IMAGE_HEIGHT): #object found, but is too low in image
-                if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE:
-                    print("Object is within Range!")
-                    in_range = True
-                    break
-                else:
-                    print("Object is too low in image. Looking further down")
+            # -----------------------------------------
+            # 4. LOW IN THE IMAGE: look down, or done
+            # -----------------------------------------
+            cy = box_center(detection)[1] / height
+            print(f"Wrist {current_angle:.1f} deg, box center at {100 * cy:.0f}% of the image height")
+            if cy >= LOW_Y:
+                if not wrist_all_the_way_down(current_angle):
+                    print("Object is low in the image. Looking further down.")
                     current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
-
-            # -----------------------------------------
-            # 3. MOVE ROBOT FORWARD
-            # -----------------------------------------
-
-            # wrist all the way down = the grasp pose's camera view, the cube is close enough
-            # (47.5 is as near the 45 row as the 50 one, it must not count as "5 cm more")
-            safe_distance = 0 if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE \
-                else get_minimum_distance(current_angle)
-            if safe_distance == 0:
+                if cy > TOO_CLOSE_Y and backups < MAX_BACKUPS:
+                    backups += 1
+                    print(f"Object too close (overran it), backing up {BACKUP_CM} cm "
+                          f"({backups}/{MAX_BACKUPS})")
+                    comm.Backward(BACKUP_CM)
+                    continue
+                print("Object is within Range!")
                 in_range = True
                 break
-            if safe_distance <= LAST_DRIVE_CM and current_angle < TARGET_ANGLE - ANGLE_TOLERANCE:
-                print(f"Wrist angle: {current_angle:.2f} degrees, only {safe_distance} cm left: "
-                      "looking further down instead of driving closer")
-                current_angle = look_down_to(TARGET_ANGLE)
-                continue
-            print(f"Wrist angle: {current_angle:.2f} degrees")
-            print(f"Attempting to move {safe_distance} cm")
 
-            result = comm.Forward(safe_distance)
-
-            print("Result: ", result)
+            # -----------------------------------------
+            # 5. DRIVE, watching the cube the whole way
+            # -----------------------------------------
+            event = drive_watching(comm, tracker)
+            if tracker.last_seen is not None:
+                last_seen_y = tracker.last_seen.center[1] / tracker.last_seen.height
+            # whatever stopped it, the next round looks again standing still and decides
+        else:
+            print(f"Approach gave up after {MAX_ROUNDS} rounds.")
 
         print("Approach algorithm finished.")
     finally:
+        tracker.close()
         comm.Stop()
         if own_comm:
             comm.Cleanup()
