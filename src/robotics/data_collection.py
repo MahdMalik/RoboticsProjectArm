@@ -274,7 +274,7 @@ def main():
                 print("Next Step Close Gripper")
                 wait_for_key()
                 print("Closing Gripper")
-                scanning.move_smooth({"gripper":50})
+                scanning.move_smooth({"shoulder_lift":50})
                 print("Gripping Closed")
                 print("Next Step: Returning to Base Configuration")
                 wait_for_key()

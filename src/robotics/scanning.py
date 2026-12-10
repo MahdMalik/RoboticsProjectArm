@@ -139,7 +139,7 @@ def move_smooth(target, duration=MOVE_DURATION, steps=MOVE_STEPS):
         time.sleep(POLL_DELAY)
         
 
-def get_detection(frame):
+def get_detection(frame, class_id=0):
 
     """
     Run YOLO and return the detected bounding box and
@@ -155,29 +155,36 @@ def get_detection(frame):
     Returns None if no object is detected.
     """
 
+    detection = None
     detections = detector.detect(frame)
-
-    if not detections:
+    if detections is None:
         return None
 
-    if isinstance(detections, list):
-        detection = max(detections, key=lambda d: d["confidence"])
-    else:
+    if isinstance(detections, dict):
+        if detections["class_id"] != class_id:
+            return None
+
         detection = detections
-    
+
+    elif isinstance(detections, list):
+        correct_detections = [
+            item for item in detections
+            if item["class_id"] == class_id
+        ]
+
+        if not correct_detections:
+            return None
+
+        detection = max(correct_detections, key=lambda d: d["confidence"])
+
     x1, y1, x2, y2 = detection["bbox"]
-
-    center_x = (x1 + x2) / 2
-    #print("in get_detection")
-    #print(detection["class_id"])
     return {
-        "bbox": (x1, y1, x2, y2),
-        "center_x": center_x,
-        "confidence": detection["confidence"],
-        "class_id" : detection["class_id"]
-    }
+            "bbox": (x1, y1, x2, y2),
+            "confidence": detection["confidence"],
+            "class_id": detection["class_id"]
+            }
 
-def capture_detection(camera):
+def capture_detection(camera, class_id=0):
     # only take a frame from after the settle time, so it matches the pan readings around it
     frame_after = time.time() + SETTLE_SECONDS
 
@@ -191,7 +198,7 @@ def capture_detection(camera):
             "shoulder_pan"
             )
     current_pan = (pan_before + pan_after) / 2
-    detection = get_detection(frame)
+    detection = get_detection(frame, class_id)
 
     print(
     f"Captured image | "
@@ -217,7 +224,8 @@ def direction_from_position(center_x, image_center):
 # Scanning algorithm
 # ------------------------------------------------------------
 
-def scanning(camera):
+def scanning(camera, class_id=0):
+    
     print("\nStarting scanning algorithm...")
 
     direction = "RIGHT"
@@ -251,7 +259,7 @@ def scanning(camera):
 
     while not found:
         # Run YOLO
-        frame, detection, current_pan = capture_detection(camera)
+        frame, detection, current_pan = capture_detection(camera, class_id)
 
         if detection is not None:
             found = True
@@ -342,7 +350,7 @@ def settle_on_best_pan(oscillations, best_pan, current_pan):
 
 
 def centering(camera, detection, image_center,
-              current_pan, previous_direction):
+              current_pan, previous_direction, class_id=0):
 
     print("\nStarting centering algorithm...")
 
@@ -522,7 +530,7 @@ def centering(camera, detection, image_center,
         # g. Capture next detection
         # ----------------------------------------------------
 
-        frame, detection, current_pan = capture_detection(camera)
+        frame, detection, current_pan = capture_detection(camera, class_id)
 
         centering_steps += 1
 
@@ -549,7 +557,7 @@ def centering(camera, detection, image_center,
 # MAIN SCANNING / CENTERING CONTROL
 # ------------------------------------------------------------
 
-def run_algorithm(camera, original_pan):
+def run_algorithm(camera, original_pan, class_id = 0):
 
     found = False
     centered = False
@@ -564,9 +572,11 @@ def run_algorithm(camera, original_pan):
 
         if not found:
 
-            detection, image_center, current_pan, direction, _vertical_direction = scanning(camera)
+            detection, image_center, current_pan, direction = scanning(camera, class_id)
 
             if detection is None:
+                continue
+            if detection != class_id:
                 continue
 
             found = True
@@ -580,7 +590,8 @@ def run_algorithm(camera, original_pan):
             detection,
             image_center,
             current_pan,
-            direction,
+            direction, 
+            class_id
         )
 
         if centered:

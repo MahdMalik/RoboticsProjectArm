@@ -72,14 +72,28 @@ TRACKER_READY_SECONDS = 15.0
 # -----------------
 # HELPER FUNCTIONS
 # -----------------
-def get_detection(frame):
+def get_detection(frame, class_id=0):
+    detection = None
     detections = detector.detect(frame)
-    if not detections:
+    if detections is None:
         return None
-    if isinstance(detections, list):
-        detection = max(detections, key = lambda d: d["confidence"])
-    else:
+
+    if isinstance(detections, dict):
+        if detections["class_id"] != class_id:
+            return None
+
         detection = detections
+
+    elif isinstance(detections, list):
+        correct_detections = [
+            item for item in detections
+            if item["class_id"] == class_id
+        ]
+
+        if not correct_detections:
+            return None
+
+        detection = max(correct_detections, key=lambda d: d["confidence"])
 
     x1, y1, x2, y2 = detection["bbox"]
     return {
@@ -88,10 +102,10 @@ def get_detection(frame):
             "class_id": detection["class_id"]
             }
 
-def capture_detection(camera):
+def capture_detection(camera, class_id=0):
     # waits out the settle time after the last move, then takes a frame from after it
     frame = camera.get_fresh_frame()
-    detection = get_detection(frame)
+    detection = get_detection(frame, class_id)
     return frame, detection
 
 TARGET_ANGLE = 50
@@ -211,13 +225,17 @@ def drive_watching(comm, tracker, low_y=LOW_Y):
 # --------------------
 # MAIN ALGORITHM
 # --------------------
-def run_algorithm(camera, comm=None):
+def run_algorithm(camera, comm=None, class_id = 0):
     """
     Drive toward the object while watching it, looking down and re-centering as it gets closer.
     Every decision is made standing still on a fresh frame; the driving in between is continuous
     and stops as soon as the cube's position in the image calls for it (drive_watching).
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
     """
+    if class_id == 1:
+        target_angle = 30
+    else:
+        target_angle = TARGET_ANGLE
     in_range = False
     realigns = 0
     backups = 0
@@ -243,7 +261,7 @@ def run_algorithm(camera, comm=None):
             # -----------------------------------------
             # 1. LOOK (standing still, fresh frame)
             # -----------------------------------------
-            frame, detection = capture_detection(camera)
+            frame, detection = capture_detection(camera, class_id)
             height, width = frame.shape[:2]
             if detection is not None:
                 last_seen_y = box_center(detection)[1] / height
@@ -252,7 +270,10 @@ def run_algorithm(camera, comm=None):
             # 2. LOST: look further down, or back up
             # -----------------------------------------
             if detection is None:
-                if not wrist_all_the_way_down(current_angle):
+                if current_angle >= target_angle - ANGLE_TOLERANCE:
+                    print("Unable to obtain a suitable detection at maximum wrist angle.")
+                    break
+                elif not wrist_all_the_way_down(current_angle):
                     print("Object not visible. Looking further down.")
                     current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
@@ -284,8 +305,8 @@ def run_algorithm(camera, comm=None):
                 turn = align_robot.pixel_offset_to_degrees(error_px, width)
                 print(f"Object off center by {error_px:.1f}px, re-aligning "
                       f"({turn:+.1f} deg, attempt {realigns}/{MAX_REALIGNS})")
-                if not align_robot.run_algorithm(camera, turn, comm,
-                                                 tolerance_percent=APPROACH_CENTER_TOLERANCE_PERCENT):
+
+                if not align_robot.run_algorithm(camera, turn, comm, class_id, tolerance_percent=APPROACH_CENTER_TOLERANCE_PERCENT):
                     print("Re-alignment failed.")
                     break
                 just_realigned = True
