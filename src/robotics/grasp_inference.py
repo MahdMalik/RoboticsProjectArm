@@ -37,6 +37,8 @@ gripper_closed = GRIPPER_CLOSED
 GRIPPER_FLOOR = 15.0
 # open at least this wide before going down, wider than the model's guess if needed
 GRIPPER_MIN_OPEN = 80.0
+# how far the gripper opens to let go of the cube (same as data_collection's drop)
+DROP_GRIPPER_OPEN = 75
 # how the arm gets from the base pose to the grasp pose:
 #   "direct": pan toward the cube first, then every joint moves straight to the predicted grasp
 #             pose in one smooth move (like the hand-guided demos), and back to base after
@@ -268,6 +270,10 @@ def close_gripper():
 def gripper_holds_something():
     """After the lift: fingers still held apart by the cube = success.
 
+    The position alone isn't enough: if the cube slips out during the lift, the fingers only
+    close to the parked goal (a few units past where they first stopped) and still look "apart".
+    So it closes again until resistance: reaching the empty-closed point = the cube is gone.
+
     If the servo tripped its overload protection it drops torque, the fingers can sit wherever
     they stopped and the position alone would look like a grasp. So a trip (torque off, or the
     servo answering with an error) counts as a miss, and torque is turned back on."""
@@ -287,10 +293,22 @@ def gripper_holds_something():
             print(f"WARNING: couldn't turn the gripper back on ({e}).")
         return False
 
-    held = position > gripper_closed + GRIPPER_HELD_MARGIN
-    print(f"Gripper at {position:.1f} (empty closes at {gripper_closed:.1f}), load {read_gripper_load()} -> "
-          f"{'something is held' if held else 'empty'}")
+    # squeeze again: a cube still there stops the fingers, an empty gripper closes all the way
+    position, met = _close_until_resistance(gripper_closed, closed_at=gripper_closed)
+    held = met and position > gripper_closed + GRIPPER_HELD_MARGIN
+    hold = max(position - GRIPPER_SQUEEZE, gripper_closed) if held else gripper_closed
+    scanning.bus.write("Goal_Position", "gripper", hold)
+    print(f"Gripper re-checked after the lift: at {position:.1f} (empty closes at {gripper_closed:.1f}), "
+          f"load {read_gripper_load()} -> {'something is held' if held else 'empty (it fell out)'}")
     return held
+
+
+def drop_cube():
+    """Put the held cube down: the same drop data collection and drop_on_success use
+    (DROPPING_POSE, then open the gripper)."""
+    print("Dropping the cube...")
+    scanning.move_smooth(DROPPING_POSE, duration=MOVE_DURATION)
+    scanning.move_smooth({"gripper": DROP_GRIPPER_OPEN})
 
 
 def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", drop_on_success=True,
@@ -376,9 +394,7 @@ def attempt_grasp(camera, policy, step_mode, confirm_descend=True, judge="ask", 
 
     if success:
         if drop_on_success:
-            print("Dropping the cube...")
-            scanning.move_smooth(DROPPING_POSE, duration=MOVE_DURATION)
-            scanning.move_smooth({"gripper": 75})
+            drop_cube()
         return SUCCESS
     scanning.move_smooth({"gripper": GRIPPER_MIN_OPEN})
     return FAILED

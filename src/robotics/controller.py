@@ -259,7 +259,8 @@ def main():
         # Return Algorithm
         # -----------------
         fetch = False
-        if fetch:
+        # only worth driving back with a cube in the gripper
+        if fetch and grasped:
             comm.Right(180)
             return_pan = scanning.run_algorithm(camera, original_pan, 1)
             print("\nSCANNING COMPLETE")
@@ -278,8 +279,19 @@ def main():
             in_return_range = approach.run_algorithm(camera, comm, 1)
             if in_return_range:
                 print("\nAPPROACH SUCCESSFUL")
+                comm.Stop()
+                # the cube may have slipped out on the way back: squeeze again first (same check
+                # as after the lift), only drop and call it delivered if it's still there
+                if grasp_inference.gripper_holds_something():
+                    # same drop as data collection: DROPPING_POSE, then open the gripper
+                    grasp_inference.drop_cube()
+                    print("\nDONE: cube delivered to the return target.")
+                else:
+                    print("\nThe cube fell out somewhere on the way back, nothing to drop.")
+                # grasped stays True on purpose: torque stays on at the end (KEEP_HOLDING), so
+                # the arm stays in its pose instead of going limp and falling
             else:
-                print("\nAPPROACH FAILED")
+                print("\nAPPROACH FAILED, still holding the cube")
         
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")

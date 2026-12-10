@@ -42,6 +42,11 @@ FINAL_Y_MAX = 0.45
 # above this the cube is still far: continuous drive, stopping early enough that the coast
 # lands it around FINAL_Y_MIN instead of past the middle
 FINAL_DRIVE_STOP_Y = 0.15
+# the return target (class_id 1) ends closer: lower in the image. Each 2 cm forward moves it
+# ~8% down. Raise both to stop closer still, lower them to stop farther away
+RETURN_FINAL_Y_MIN = 0.45
+RETURN_FINAL_Y_MAX = 0.60
+RETURN_FINAL_DRIVE_STOP_Y = 0.30
 FINE_STEP_CM = 2
 MAX_FINE_STEPS = 10
 BACKUP_CM = 3
@@ -238,8 +243,11 @@ def run_algorithm(camera, comm=None, class_id = 0):
     """
     if class_id == 1:
         target_angle = 30
+        final_y_min, final_y_max, final_drive_stop_y = \
+            RETURN_FINAL_Y_MIN, RETURN_FINAL_Y_MAX, RETURN_FINAL_DRIVE_STOP_Y
     else:
         target_angle = TARGET_ANGLE
+        final_y_min, final_y_max, final_drive_stop_y = FINAL_Y_MIN, FINAL_Y_MAX, FINAL_DRIVE_STOP_Y
     in_range = False
     realigns = 0
     backups = 0
@@ -330,27 +338,27 @@ def run_algorithm(camera, comm=None, class_id = 0):
                 # -------------------------------------
                 # 4b. FINAL POSITIONING: cube in the middle of the image
                 # -------------------------------------
-                if FINAL_Y_MIN <= cy <= FINAL_Y_MAX:
+                if final_y_min <= cy <= final_y_max:
                     print("Object is within Range, centered for the grasp!")
                     in_range = True
                     break
                 if fine_steps >= MAX_FINE_STEPS:
                     # close enough to try: the grasp model still gets the real box position
-                    print(f"Couldn't get the cube into {100 * FINAL_Y_MIN:.0f}-{100 * FINAL_Y_MAX:.0f}% "
+                    print(f"Couldn't get the cube into {100 * final_y_min:.0f}-{100 * final_y_max:.0f}% "
                           f"in {MAX_FINE_STEPS} small moves, grasping from here.")
                     in_range = True
                     break
-                if cy > FINAL_Y_MAX:
+                if cy > final_y_max:
                     fine_steps += 1
                     print(f"Too close, backing up {FINE_STEP_CM} cm ({fine_steps}/{MAX_FINE_STEPS})")
                     comm.Backward(FINE_STEP_CM)
                     continue
-                if cy >= FINAL_DRIVE_STOP_Y:
+                if cy >= final_drive_stop_y:
                     fine_steps += 1
                     print(f"Almost there, forward {FINE_STEP_CM} cm ({fine_steps}/{MAX_FINE_STEPS})")
                     comm.Forward(FINE_STEP_CM)
                     continue
-                drive_stop_y = FINAL_DRIVE_STOP_Y
+                drive_stop_y = final_drive_stop_y
 
             # -----------------------------------------
             # 5. DRIVE, watching the cube the whole way
