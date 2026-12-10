@@ -180,6 +180,8 @@ def get_detection(frame, class_id=0):
     x1, y1, x2, y2 = detection["bbox"]
     return {
             "bbox": (x1, y1, x2, y2),
+            # the scanning printout uses it (main had it, the merge with return_to_sender lost it)
+            "center_x": (x1 + x2) / 2,
             "confidence": detection["confidence"],
             "class_id": detection["class_id"]
             }
