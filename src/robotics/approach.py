@@ -25,14 +25,28 @@ WRIST_ANGLE_DISTANCE = {
 # -----------------
 # HELPER FUNCTIONS
 # -----------------
-def get_detection(frame):
+def get_detection(frame, class_id=0):
+    detection = None
     detections = detector.detect(frame)
-    if not detections:
+    if detections is None:
         return None
-    if isinstance(detections, list):
-        detection = max(detections, key = lambda d: d["confidence"])
-    else:
+
+    if isinstance(detections, dict):
+        if detections["class_id"] != class_id:
+            return None
+
         detection = detections
+
+    elif isinstance(detections, list):
+        correct_detections = [
+            item for item in detections
+            if item["class_id"] == class_id
+        ]
+
+        if not correct_detections:
+            return None
+
+        detection = max(correct_detections, key=lambda d: d["confidence"])
 
     x1, y1, x2, y2 = detection["bbox"]
     return {
@@ -41,10 +55,10 @@ def get_detection(frame):
             "class_id": detection["class_id"]
             }
 
-def capture_detection(camera):
+def capture_detection(camera, class_id=0):
     # waits out the settle time after the last move, then takes a frame from after it
     frame = camera.get_fresh_frame()
-    detection = get_detection(frame)
+    detection = get_detection(frame, class_id)
     return frame, detection
 
 # when the next drive would be this short or less and the wrist can still look further down,
@@ -97,7 +111,7 @@ def is_detection_too_low(detection, image_height):
 # --------------------
 # MAIN ALGORITHM
 # --------------------
-def run_algorithm(camera, comm=None):
+def run_algorithm(camera, comm=None, class_id = 0):
     """
     Drive toward the object, looking down and re-centering as it gets closer.
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
@@ -126,7 +140,7 @@ def run_algorithm(camera, comm=None):
             # 1. CAPTURE IMAGE AND CHECK FOR DETECTION
             # -----------------------------------------
 
-            frame, detection = capture_detection(camera)
+            frame, detection = capture_detection(camera, class_id)
 
             # -----------------------------------------
             # 2. DETERMINE IF WE NEED TO LOOK DOWN
@@ -161,7 +175,7 @@ def run_algorithm(camera, comm=None):
                 print(f"Object off center by {error_px:.1f}px, re-aligning "
                       f"({turn:+.1f} deg, attempt {realigns}/{MAX_REALIGNS})")
 
-                if not align_robot.run_algorithm(camera, turn, comm):
+                if not align_robot.run_algorithm(camera, turn, comm, class_id):
                     print("Re-alignment failed.")
                     break
                 just_realigned = True

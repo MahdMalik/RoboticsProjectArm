@@ -28,7 +28,7 @@ def pixel_offset_to_degrees(error_px, frame_width):
 # -----------------------------------------------
 # HELPER FUNCTIONS
 # -----------------------------------------------
-def get_detection(frame):
+def get_detection(frame, class_id=0):
     """
     Run YOLO and return the detected bounding box and horizontal center
     Expected detector output:
@@ -39,38 +39,50 @@ def get_detection(frame):
     }
     Returns None if no objected is detected
     """
+    detection = None
     detections = detector.detect(frame)
-    if not detections:
+    if detections is None:
         return None
-    if isinstance(detections, list):
-        detection = max(detections, key = lambda d: d["confidence"])
-    else:
+
+    if isinstance(detections, dict):
+        if detections["class_id"] != class_id:
+            return None
+
         detection = detections
 
+    elif isinstance(detections, list):
+        correct_detections = [
+            item for item in detections
+            if item["class_id"] == class_id
+        ]
+
+        if not correct_detections:
+            return None
+
+        detection = max(correct_detections, key=lambda d: d["confidence"])
+
     x1, y1, x2, y2 = detection["bbox"]
-    center_x = (x1 + x2) / 2
     return {
             "bbox": (x1, y1, x2, y2),
-            "center_x": center_x,
             "confidence": detection["confidence"],
             "class_id": detection["class_id"]
             }
 
-def capture_detection(camera):
+def capture_detection(camera, class_id):
     """ 
     gets the image from the detector and runs get_detection
     waits for a frame taken after the robot settles (see Camera.get_fresh_frame)
     """
     # waits out the settle time after the last move, then takes a frame from after it
     frame = camera.get_fresh_frame()
-    detection = get_detection(frame)
+    detection = get_detection(frame, class_id)
     return frame, detection
 
 # --------------------------------------------------------
 # MAIN ALIGNMENT ALGORITHM
 # --------------------------------------------------------
 
-def run_algorithm(camera, angle, comm=None):
+def run_algorithm(camera, angle, comm=None, class_id=0):
     """
     Turn the rover until the object is centered. angle > 0 turns right first.
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
@@ -123,7 +135,7 @@ def run_algorithm(camera, angle, comm=None):
             # ---------------------------
             # B. Detect the object
             # ---------------------------
-            frame, detection = capture_detection(camera)
+            frame, detection = capture_detection(camera, class_id)
             if detection is None:
                 print("Failed to identify object")
                 break

@@ -94,6 +94,7 @@ def main():
         researches = 0
         grasped = False
         stop = False
+        centered_pan
         # ------------------------------------------------
         # 2. SCANNING / CENTERING
         # ------------------------------------------------
@@ -102,7 +103,8 @@ def main():
 
             centered_pan = scanning.run_algorithm(
                 camera,
-                original_pan
+                original_pan,
+                0
             )
 
             print("\nSCANNING COMPLETE")
@@ -115,7 +117,7 @@ def main():
             # ------------------------------------------------
 
             if abs(centered_pan) >= 1:
-                aligned = align_robot.run_algorithm(camera, centered_pan, comm)
+                aligned = align_robot.run_algorithm(camera, centered_pan, comm, 0)
             else:
                 aligned = True
             if aligned:
@@ -191,6 +193,33 @@ def main():
                 print(f"Holding the cube for {HOLD_SECONDS} s, then releasing the arm "
                       "(torque off, the cube will drop)...")
                 time.sleep(HOLD_SECONDS)
+
+        #------------------
+        # Return Algorithm
+        # -----------------
+        fetch = False
+        if fetch:
+            comm.Right(180)
+            return_pan = scanning.run_algorithm(camera, original_pan, 1)
+            print("\nSCANNING COMPLETE")
+            print(f"Return pan angle: {return_pan:.2f}°")
+            
+            scanning.move_smooth({"shoulder_pan": 0.0})
+
+            if abs(return_pan) >= 1:
+                return_aligned = align_robot.run_algorithm(camera, centered_pan, comm, 1)
+            else:
+                return_aligned = True
+            if return_aligned:
+                print("\nROBOT ALIGNMENT COMPLETE")
+            else:
+                print("\nROBOT ALIGNMENT FAILED")
+            in_return_range = approach.run_algorithm(camera, comm)
+            if in_return_range:
+                print("\nAPPROACH SUCCESSFUL")
+            else:
+                print("\nAPPROACH FAILED")
+        
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
 
