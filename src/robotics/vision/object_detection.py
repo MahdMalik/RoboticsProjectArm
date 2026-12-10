@@ -4,6 +4,8 @@ import os
 # ultralytics import below, and living here covers every script that uses the detector.
 os.environ.setdefault("YOLO_OFFLINE", "true")
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# bigger CUDA compile cache, see controller.py (must be set before torch starts CUDA)
+os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
 
 from ultralytics import YOLO
 import cv2

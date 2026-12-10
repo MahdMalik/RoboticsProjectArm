@@ -82,7 +82,7 @@ def capture_detection(camera, class_id):
 # MAIN ALIGNMENT ALGORITHM
 # --------------------------------------------------------
 
-def run_algorithm(camera, angle, comm=None, class_id=0):
+def run_algorithm(camera, angle, comm=None, class_id=0, tolerance_percent=None):
     """
     Turn the rover until the object is centered. angle > 0 turns right first.
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
@@ -152,7 +152,10 @@ def run_algorithm(camera, angle, comm=None, class_id=0):
             # ---------------------------------------------
             # C. Object is detected, check if it's aligned
             # ---------------------------------------------
-            if is_centered(detection["bbox"], image_center):
+            # tolerance_percent None = scanning's default (4% of the width)
+            centered = is_centered(detection["bbox"], image_center) if tolerance_percent is None \
+                else is_centered(detection["bbox"], image_center, tolerance_percent)
+            if centered:
                 aligned = True
                 print("\nObject Aligned")
                 break
