@@ -18,7 +18,7 @@ from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
 # how many real grasps (arm went down and closed) to try before giving up. After a miss the
 # arm goes back to the grasp base pose and looks again: cube still in view -> grasp again
 # right there, cube gone (knocked away) -> search for it again (scan -> align -> approach)
-MAX_GRASP_ATTEMPTS = 3
+MAX_GRASP_ATTEMPTS = 10
 # how many times to go back to searching because the cube wasn't visible from the grasp pose
 MAX_RESEARCHES = 3
 # True: press p before the arm descends onto the cube (x skips it). False: fully hands-off run
