@@ -2,18 +2,41 @@
 # controller.py
 # Author: Stephen Belcher
 # ------------------------
+import faulthandler
+import os
+import sys
 import time
 
+# must run before ANY import that pulls in ultralytics / huggingface (`import scanning` loads
+# YOLO), setting them after that is too late. vision/object_detection.py sets them too.
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# ---- startup timing: find what makes startup slow ----
+# every step prints how long since the program started. If startup is still going after
+# STARTUP_HANG_DUMP_SECONDS, Python prints the stack of every thread (repeating), which shows
+# exactly which line it's stuck on. It's switched off once the Arduino handshake is done.
+STARTUP_HANG_DUMP_SECONDS = 10
+_START = time.perf_counter()
+
+
+def startup_step(message):
+    print(f"[startup {time.perf_counter() - _START:5.1f}s] {message}", flush=True)
+
+
+faulthandler.dump_traceback_later(STARTUP_HANG_DUMP_SECONDS, repeat=True, file=sys.stderr)
+
+startup_step("importing scanning (torch, lerobot, YOLO load + warmup)...")
 import scanning
+startup_step("importing align_robot / approach / grasp_inference...")
 import align_robot
 import approach
 import grasp_inference
-import os
-os.environ.setdefault("YOLO_OFFLINE", "true")
 
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
 from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
+startup_step("imports done")
 
 # how many real grasps (arm went down and closed) to try before giving up. After a miss the
 # arm goes back to the grasp base pose and looks again: cube still in view -> grasp again
@@ -52,6 +75,7 @@ def main():
     try:
 
         # load the grasp model first so a missing/broken model fails before anything moves
+        startup_step("loading grasp model...")
         policy = GraspPolicy.load(DEFAULT_MODEL_PATH)
         print(f"Loaded grasp model {DEFAULT_MODEL_PATH}")
 
@@ -59,6 +83,7 @@ def main():
         # 1. INITIALIZE HARDWARE
         # ------------------------------------------------
 
+        startup_step("connecting arm servo bus...")
         scanning.bus.connect()
         connected = True
         print("Successfully connected to motor bus.")
@@ -76,8 +101,10 @@ def main():
 
             scanning.bus.write("Torque_Enable", m, 1)
 
+        startup_step("moving arm to base pose...")
         scanning.move_smooth(BASE_CONFIGURATION)
 
+        startup_step("opening camera...")
         camera = Camera()
         print("Camera connected.")
 
@@ -90,11 +117,15 @@ def main():
 
         # one rover connection for the whole run, opening the port reboots the Arduino
         # PORT None = find the Arduino automatically, never picking the arm's servo bus port
+        startup_step("opening Arduino port (the board reboots, about 2 s)...")
         comm = ArduinoComm(BAUD_RATE, PORT, exclude_ports=[scanning.PORT])
+        startup_step("Arduino handshake...")
         if not comm.Handshake():
             print("Error: Arduino did not respond to handshake.")
             return
         print("Arduino connected.")
+        faulthandler.cancel_dump_traceback_later()
+        startup_step("startup done")
         grasp_attempts = 0
         researches = 0
         grasped = False
@@ -200,6 +231,7 @@ def main():
         print("\nProgram interrupted by user.")
 
     finally:
+        faulthandler.cancel_dump_traceback_later()
 
         if camera is not None:
             camera.release()
