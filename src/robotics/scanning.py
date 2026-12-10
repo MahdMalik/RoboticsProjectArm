@@ -21,6 +21,7 @@ CAMERA_INDEX = 0
 
 # Scanning configuration
 WRIST_SCANNING_POSITION = 25.0  # Alpha (degrees)
+WRIST_SCANNING_POSITIONS = [5.0, 25.0, 49.0]  # Alpha (degrees)
 
 PAN_INCREMENT = 15.0             # Degrees per scanning step
 PAN_MIN_INCREMENT = 1.0
@@ -217,15 +218,18 @@ def direction_from_position(center_x, image_center):
 # ------------------------------------------------------------
 
 def scanning(camera):
-    
     print("\nStarting scanning algorithm...")
 
     direction = "RIGHT"
     increment = PAN_INCREMENT
+    pan_hold = True
+    vertical_direction = "DOWN"
+    wrist_pos = 0
 
     current_pan = bus.read("Present_Position", "shoulder_pan")
 
     last_move_direction = direction
+    last_move_vertical_direction = vertical_direction
 
     found = False
 
@@ -236,7 +240,7 @@ def scanning(camera):
     print("Moving wrist to scanning position...")
 
     move_smooth({
-        "wrist_flex": WRIST_SCANNING_POSITION
+        "wrist_flex": WRIST_SCANNING_POSITIONS[wrist_pos]
     })
 
     print("Wrist reached scanning position.")
@@ -246,65 +250,77 @@ def scanning(camera):
     # --------------------------------------------------------
 
     while not found:
-
         # Run YOLO
         frame, detection, current_pan = capture_detection(camera)
 
         if detection is not None:
-
             found = True
-
             print("\nOBJECT DETECTED!")
-
             print(f"Bounding box: {detection['bbox']}")
             print(f"Object center: {detection['center_x']:.1f}")
             print(f"Shoulder Pan: {current_pan}")
-
-            # Retrieve image center
             image_center = frame.shape[1] / 2
+            return detection, image_center, current_pan, last_move_direction, last_move_vertical_direction
 
-            return detection, image_center, current_pan, last_move_direction
-        # Determine next pan position
-        if direction == "RIGHT":
+        if pan_hold:
+            # Index 0 is the highest wrist view and the final index is the
+            # lowest. Do not wrap: an endpoint must be followed by a pan move.
+            wrist_step = 1 if vertical_direction == "DOWN" else -1
+            next_wrist_pos = wrist_pos + wrist_step
+            if not 0 <= next_wrist_pos < len(WRIST_SCANNING_POSITIONS):
+                raise RuntimeError("Invalid wrist scan state: attempted to move beyond a wrist endpoint.")
 
-            next_pan = min(
-                current_pan + increment,
-                PAN_MAX
+            next_wrist = WRIST_SCANNING_POSITIONS[next_wrist_pos]
+            print(
+                f"Moving wrist position to {next_wrist:.1f}° | "
+                f"Direction: {vertical_direction}"
             )
+            success = move_smooth({
+                "wrist_flex": next_wrist
+            })
+            if not success:
+                print("ERROR: Wrist failed to reach target.")
+                continue
 
+            wrist_pos = next_wrist_pos
+            last_move_vertical_direction = vertical_direction
+
+            # Finish this vertical brush at an endpoint, then pan exactly once.
+            if wrist_pos == len(WRIST_SCANNING_POSITIONS) - 1:
+                vertical_direction = "UP"
+                pan_hold = False
+            elif wrist_pos == 0:
+                vertical_direction = "DOWN"
+                pan_hold = False
         else:
-
-            next_pan = max(
-                current_pan - increment,
-                PAN_MIN
+            next_pan = (
+                min(current_pan + increment, PAN_MAX)
+                if direction == "RIGHT"
+                else max(current_pan - increment, PAN_MIN)
             )
+            print(
+                f"Moving shoulder pan to {next_pan:.1f}° | "
+                f"Direction: {direction}"
+            )
+            success = move_smooth({"shoulder_pan": next_pan})
+            if not success:
+                print("ERROR: Shoulder pan failed to reach target.")
+                continue
 
-        # Remember direction of the actual movement
-        last_move_direction = direction
-
-        # Move shoulder pan
-        success = move_smooth({
-            "shoulder_pan": next_pan
-        })
-
-        if not success:
-            print("ERROR: Shoulder pan failed to reach target.")
-            continue
-
-
-        # Flip direction at limits
-        if next_pan >= PAN_MAX:
-            direction = "LEFT"
-
-        elif next_pan <= PAN_MIN:
-            direction = "RIGHT"
+            current_pan = next_pan
+            last_move_direction = direction
+            if current_pan >= PAN_MAX:
+                direction = "LEFT"
+            elif current_pan <= PAN_MIN:
+                direction = "RIGHT"
+            pan_hold = True
 
         print(
             f"Scanning | Pan: {current_pan:.1f}° | "
             f"Direction: {direction}"
         )
 
-    return None, None, current_pan, direction
+    return None, None, current_pan, direction, vertical_direction
 # ------------------------------------------------------------
 # CENTERING
 # ------------------------------------------------------------
@@ -548,7 +564,7 @@ def run_algorithm(camera, original_pan):
 
         if not found:
 
-            detection, image_center, current_pan, direction = scanning(camera)
+            detection, image_center, current_pan, direction, _vertical_direction = scanning(camera)
 
             if detection is None:
                 continue
@@ -564,7 +580,7 @@ def run_algorithm(camera, original_pan):
             detection,
             image_center,
             current_pan,
-            direction
+            direction,
         )
 
         if centered:
