@@ -12,15 +12,15 @@ from cube_tracker import CubeTracker
 # one shared YOLO model, see align_robot
 detector = scanning.detector
 # how many times one approach may stop to re-center before giving up
-MAX_REALIGNS = 5
+MAX_REALIGNS = 8
 
 # ---- continuous approach (drive while watching the cube, see cube_tracker.py) ----
 # The rover drives forward nonstop while a background thread runs YOLO on every frame. It
 # stops the moment the cube's position in the image says so:
 #   drifts left/right   -> stop, turn to re-center (align_robot), drive on
-#   reaches LOW_Y       -> stop, tilt the wrist down a step (the cube moves back up), drive on.
-#                          With the wrist all the way down this is "in range", done
-#   too far down        -> (wrist all the way down) back up a little
+#   reaches LOW_Y       -> stop, tilt the wrist down a step (the cube moves back up), drive on
+#   wrist all the way down -> final positioning: short fixed moves forward/back until the cube
+#                          sits in the middle of the image (FINAL_Y_MIN..FINAL_Y_MAX), done
 #   lost                -> stop, look further down / back up (it most likely went under the camera)
 # box center height, as a fraction of the image height (0 = top), where the cube counts as "low"
 # Same line while driving and standing still: a different line would make it stop, decide to
@@ -28,9 +28,25 @@ MAX_REALIGNS = 5
 # YOLO + serial + braking take ~0.1-0.2 s, the next look-down step takes care of that.)
 LOW_Y = 0.5
 # with the wrist all the way down: box center below this = overran it, back up
-TOO_CLOSE_Y = 0.85
+# ---- final positioning (wrist all the way down, right before the grasp) ----
+# The grasp model learned from demos where the cube's box center sat around the middle of the
+# image (median 52% down, 52% across, grasp_data/grasps.csv), so it ends there: inside
+# FINAL_Y_MIN..FINAL_Y_MAX, nudged with short fixed moves instead of the continuous drive.
+# (The continuous drive coasts past where it was told to stop by 10-25% of the image height,
+# fine while the wrist can still tilt to make up for it, too much for the last bit.)
+FINAL_Y_MIN = 0.40
+FINAL_Y_MAX = 0.60
+# above this the cube is still far: continuous drive, stopping early enough that the coast
+# lands it around FINAL_Y_MIN instead of past the middle
+FINAL_DRIVE_STOP_Y = 0.25
+FINE_STEP_CM = 2
+MAX_FINE_STEPS = 10
 BACKUP_CM = 3
 MAX_BACKUPS = 4
+# standing still, how far off center (% of width) the cube may be. Not the 4% scanning uses:
+# the rover's smallest reliable turn (align_robot.MIN_ANGLE, 5 deg) moves the cube ~10% of the
+# width, so 4% could never be hit and it just swung back and forth (seen on the robot)
+APPROACH_CENTER_TOLERANCE_PERCENT = 8.0
 # while driving, how far off center (% of width) before stopping to turn. Wider than the 4% used
 # when standing still, so small wobble doesn't stop it every half second
 DRIVE_CENTER_TOLERANCE_PERCENT = 8.0
@@ -135,7 +151,7 @@ def close_tracker():
         _tracker = None
 
 
-def drive_watching(comm, tracker):
+def drive_watching(comm, tracker, low_y=LOW_Y):
     """
     Drive forward until the tracker sees something worth stopping for. Returns the event.
     The rover is always stopped when this returns, also on an error.
@@ -146,7 +162,7 @@ def drive_watching(comm, tracker):
         cx, cy = obs.center
         if abs(cx - obs.width / 2) > obs.width * DRIVE_CENTER_TOLERANCE_PERCENT / 100:
             return OFF_CENTER
-        if cy >= obs.height * LOW_Y:
+        if cy >= obs.height * low_y:
             return LOW
         return None
 
@@ -202,6 +218,7 @@ def run_algorithm(camera, comm=None):
     in_range = False
     realigns = 0
     backups = 0
+    fine_steps = 0
     # right after a re-align, trust it for one frame, otherwise an alignment that settled
     # for "close enough" after oscillating would just be retried over and over
     just_realigned = False
@@ -254,7 +271,8 @@ def run_algorithm(camera, comm=None):
             image_center = width / 2
             if just_realigned:
                 just_realigned = False
-            elif not scanning.is_centered(detection["bbox"], image_center):
+            elif not scanning.is_centered(detection["bbox"], image_center,
+                                          APPROACH_CENTER_TOLERANCE_PERCENT):
                 realigns += 1
                 if realigns > MAX_REALIGNS:
                     print(f"Object still off center after {MAX_REALIGNS} re-alignments.")
@@ -263,7 +281,8 @@ def run_algorithm(camera, comm=None):
                 turn = align_robot.pixel_offset_to_degrees(error_px, width)
                 print(f"Object off center by {error_px:.1f}px, re-aligning "
                       f"({turn:+.1f} deg, attempt {realigns}/{MAX_REALIGNS})")
-                if not align_robot.run_algorithm(camera, turn, comm):
+                if not align_robot.run_algorithm(camera, turn, comm,
+                                                 tolerance_percent=APPROACH_CENTER_TOLERANCE_PERCENT):
                     print("Re-alignment failed.")
                     break
                 just_realigned = True
@@ -274,25 +293,42 @@ def run_algorithm(camera, comm=None):
             # -----------------------------------------
             cy = box_center(detection)[1] / height
             print(f"Wrist {current_angle:.1f} deg, box center at {100 * cy:.0f}% of the image height")
-            if cy >= LOW_Y:
-                if not wrist_all_the_way_down(current_angle):
+            if not wrist_all_the_way_down(current_angle):
+                if cy >= LOW_Y:
                     print("Object is low in the image. Looking further down.")
                     current_angle = look_down_to(next_wrist_angle(current_angle))
                     continue
-                if cy > TOO_CLOSE_Y and backups < MAX_BACKUPS:
-                    backups += 1
-                    print(f"Object too close (overran it), backing up {BACKUP_CM} cm "
-                          f"({backups}/{MAX_BACKUPS})")
-                    comm.Backward(BACKUP_CM)
+                drive_stop_y = LOW_Y
+            else:
+                # -------------------------------------
+                # 4b. FINAL POSITIONING: cube in the middle of the image
+                # -------------------------------------
+                if FINAL_Y_MIN <= cy <= FINAL_Y_MAX:
+                    print("Object is within Range, centered for the grasp!")
+                    in_range = True
+                    break
+                if fine_steps >= MAX_FINE_STEPS:
+                    # close enough to try: the grasp model still gets the real box position
+                    print(f"Couldn't get the cube into {100 * FINAL_Y_MIN:.0f}-{100 * FINAL_Y_MAX:.0f}% "
+                          f"in {MAX_FINE_STEPS} small moves, grasping from here.")
+                    in_range = True
+                    break
+                if cy > FINAL_Y_MAX:
+                    fine_steps += 1
+                    print(f"Too close, backing up {FINE_STEP_CM} cm ({fine_steps}/{MAX_FINE_STEPS})")
+                    comm.Backward(FINE_STEP_CM)
                     continue
-                print("Object is within Range!")
-                in_range = True
-                break
+                if cy >= FINAL_DRIVE_STOP_Y:
+                    fine_steps += 1
+                    print(f"Almost there, forward {FINE_STEP_CM} cm ({fine_steps}/{MAX_FINE_STEPS})")
+                    comm.Forward(FINE_STEP_CM)
+                    continue
+                drive_stop_y = FINAL_DRIVE_STOP_Y
 
             # -----------------------------------------
             # 5. DRIVE, watching the cube the whole way
             # -----------------------------------------
-            event = drive_watching(comm, tracker)
+            event = drive_watching(comm, tracker, drive_stop_y)
             if tracker.last_seen is not None:
                 last_seen_y = tracker.last_seen.center[1] / tracker.last_seen.height
             # whatever stopped it, the next round looks again standing still and decides
