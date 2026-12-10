@@ -116,6 +116,10 @@ def run_algorithm(camera, comm=None, class_id = 0):
     Drive toward the object, looking down and re-centering as it gets closer.
     Pass an open ArduinoComm to reuse it, opening a new one reboots the Arduino (about 3 s).
     """
+    if class_id == 1:
+        target_angle = 30
+    else:
+        target_angle = TARGET_ANGLE
     in_range = False
     realigns = 0
     # right after a re-align, trust it for one frame, otherwise an alignment that settled
@@ -146,7 +150,7 @@ def run_algorithm(camera, comm=None, class_id = 0):
             # 2. DETERMINE IF WE NEED TO LOOK DOWN
             # -----------------------------------------
             if detection is None:
-                if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE:
+                if current_angle >= target_angle - ANGLE_TOLERANCE:
                     print("Unable to obtain a suitable detection at maximum wrist angle.")
                     break
                 else:
@@ -183,7 +187,7 @@ def run_algorithm(camera, comm=None, class_id = 0):
                 continue
 
             if is_detection_too_low(detection, IMAGE_HEIGHT): #object found, but is too low in image
-                if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE:
+                if current_angle >= target_angle - ANGLE_TOLERANCE:
                     print("Object is within Range!")
                     in_range = True
                     break
@@ -198,7 +202,7 @@ def run_algorithm(camera, comm=None, class_id = 0):
 
             # wrist all the way down = the grasp pose's camera view, the cube is close enough
             # (47.5 is as near the 45 row as the 50 one, it must not count as "5 cm more")
-            safe_distance = 0 if current_angle >= TARGET_ANGLE - ANGLE_TOLERANCE \
+            safe_distance = 0 if current_angle >= target_angle - ANGLE_TOLERANCE \
                 else get_minimum_distance(current_angle)
             if safe_distance == 0:
                 in_range = True
@@ -206,7 +210,7 @@ def run_algorithm(camera, comm=None, class_id = 0):
             if safe_distance <= LAST_DRIVE_CM and current_angle < TARGET_ANGLE - ANGLE_TOLERANCE:
                 print(f"Wrist angle: {current_angle:.2f} degrees, only {safe_distance} cm left: "
                       "looking further down instead of driving closer")
-                current_angle = look_down_to(TARGET_ANGLE)
+                current_angle = look_down_to(target_angle)
                 continue
             print(f"Wrist angle: {current_angle:.2f} degrees")
             print(f"Attempting to move {safe_distance} cm")
