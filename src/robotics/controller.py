@@ -111,6 +111,11 @@ def main():
         startup_step("moving arm to base pose...")
         scanning.move_smooth(BASE_CONFIGURATION)
 
+        # where the empty gripper's fingers actually meet: "closed" moved since the demos (50
+        # left them open), so it's measured every run instead of trusted. Nothing is held yet.
+        startup_step("measuring the closed gripper...")
+        BASE_CONFIGURATION["gripper"] = grasp_inference.find_gripper_closed()
+
         startup_step("opening camera...")
         camera = Camera()
         print("Camera connected.")

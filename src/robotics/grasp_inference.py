@@ -28,8 +28,13 @@ from vision.cube_angle import cube_angle, angle_to_csv, ANGLE_METHOD
 RESULTS_DIR = store_data.DATA_DIR / "inference"
 RESULTS_CSV = store_data.DATA_DIR / "inference_results.csv"
 
-# gripper values from data_collection: 50 is closed, the demos opened it to about 57-92
+# gripper values from data_collection: 50 was closed, the demos opened it to about 57-92.
+# Only the starting guess now: find_gripper_closed() measures the real empty-closed point at
+# startup (controller.py) and stores it in gripper_closed, everything below uses that.
 GRIPPER_CLOSED = 50.0
+gripper_closed = GRIPPER_CLOSED
+# never command the gripper below this, whatever happens (0-100 scale)
+GRIPPER_FLOOR = 15.0
 # open at least this wide before going down, wider than the model's guess if needed
 GRIPPER_MIN_OPEN = 80.0
 # how the arm gets from the base pose to the grasp pose:
@@ -45,8 +50,8 @@ RANGE_MARGIN_DEG = 5.0
 # slower moves near the cube
 DESCEND_DURATION = 1.5
 MOVE_DURATION = 1.0
-# judge="gripper": after lifting, a gripper still this far above GRIPPER_CLOSED means the
-# cube is between the fingers (an empty gripper closes all the way to ~50)
+# judge="gripper": after lifting, a gripper still this far above gripper_closed means the
+# cube is between the fingers (an empty gripper closes all the way to gripper_closed)
 GRIPPER_HELD_MARGIN = 3.0
 
 # ---- gentle closing ----
@@ -59,6 +64,10 @@ GRIPPER_STEP_DELAY = 0.05
 # fingers moved less than this for GRIPPER_STALL_CHECKS checks in a row = they hit the cube
 GRIPPER_STALL_MOVE = 0.5
 GRIPPER_STALL_CHECKS = 4
+# ...or the servo's load (0.1% of max torque) is above this = pushing against something.
+# The torque limit is 500, so a stall reads around there. The load is printed on every close,
+# tune it from those numbers if it stops too early (lower = more sensitive)
+GRIPPER_STALL_LOAD = 350
 # once stalled on the cube, hold the goal this far past where the fingers stopped: that gap is
 # what sets the squeeze (bigger = firmer grip, more strain). Raise it if the cube slips out.
 GRIPPER_SQUEEZE = 3.0
@@ -177,38 +186,79 @@ def read_gripper_load():
         return None
 
 
-def close_gripper():
-    """Close in small steps and stop pushing once the fingers stall on the cube.
-
-    Commanding the gripper straight to GRIPPER_CLOSED with a cube in the way leaves the motor
-    stalled against it at full effort until something gives (overload trip, hot servo).
-    Instead, when the fingers stop moving, the goal is parked GRIPPER_SQUEEZE past where they
-    stopped, so the servo holds the cube with a small, steady force.
-    Returns where the fingers ended up."""
+def _close_until_resistance(floor, closed_at=None):
+    """Step the gripper goal down toward `floor` until the fingers meet resistance (they stop
+    moving, or the servo's load climbs) or reach the floor.
+    closed_at: the known empty-closed point, reaching it ends the close at once (no resistance,
+    nothing in the way) instead of the fingers pushing on each other until the timeout.
+    Returns (position, met_resistance)."""
     position = scanning.bus.read("Present_Position", "gripper")
     goal = position
     still = 0
+    peak_load = 0
     start = time.perf_counter()
-
     while time.perf_counter() - start < GRIPPER_CLOSE_TIMEOUT:
-        if goal > GRIPPER_CLOSED:
-            goal = max(goal - GRIPPER_CLOSE_STEP, GRIPPER_CLOSED)
+        if goal > floor:
+            goal = max(goal - GRIPPER_CLOSE_STEP, floor)
             scanning.bus.write("Goal_Position", "gripper", goal)
         time.sleep(GRIPPER_STEP_DELAY)
 
         new_position = scanning.bus.read("Present_Position", "gripper")
+        load = read_gripper_load() or 0
+        peak_load = max(peak_load, load)
         still = still + 1 if abs(new_position - position) < GRIPPER_STALL_MOVE else 0
         position = new_position
 
-        if position <= GRIPPER_CLOSED + 1.0:
-            print(f"Gripper closed all the way ({position:.1f}), nothing in the way.")
-            return position
-        if still >= GRIPPER_STALL_CHECKS and goal < position - GRIPPER_SQUEEZE:
-            break
-    else:
-        print("WARNING: gripper close timed out.")
+        if closed_at is not None and position <= closed_at + 1.0:
+            return position, False
+        # the goal is already past the fingers: they're being held back by something
+        pushing = goal < position - GRIPPER_SQUEEZE
+        if pushing and (still >= GRIPPER_STALL_CHECKS or load >= GRIPPER_STALL_LOAD):
+            why = "load" if load >= GRIPPER_STALL_LOAD else "stopped moving"
+            print(f"Gripper met resistance at {position:.1f} ({why}, load {load}, peak {peak_load})")
+            return position, True
+        if goal <= floor and abs(position - floor) < 1.0:
+            print(f"Gripper reached {position:.1f} with no resistance (peak load {peak_load})")
+            return position, False
+    print(f"WARNING: gripper close timed out at {position:.1f} (peak load {peak_load}).")
+    return position, True
 
-    hold = max(position - GRIPPER_SQUEEZE, GRIPPER_CLOSED)
+
+def find_gripper_closed():
+    """Measure where the EMPTY gripper's fingers meet: close until resistance and remember that
+    position in gripper_closed. Call with nothing in the gripper (controller.py does it at
+    startup, in the base pose). Afterwards the base poses use it as their gripper value."""
+    global gripper_closed
+    limit_gripper_torque()
+    position, met = _close_until_resistance(GRIPPER_FLOOR)
+    # hold right where they met, no squeeze: fingers pushing on each other is what tripped
+    # the overload protection before
+    scanning.bus.write("Goal_Position", "gripper", position)
+    if not met:
+        print(f"WARNING: the gripper closed down to the floor ({GRIPPER_FLOOR}) without the fingers "
+              "meeting anything. Check it, using that as closed for now.")
+    gripper_closed = position
+    # the grasp base pose (shared with data_collection) closes the gripper too
+    BASE_CONFIGURATION["gripper"] = gripper_closed
+    print(f"Empty gripper closes at {gripper_closed:.1f} (was assumed {GRIPPER_CLOSED:.0f})")
+    return gripper_closed
+
+
+def close_gripper():
+    """Close until the fingers meet resistance, instead of driving to a fixed value.
+
+    Commanding the gripper straight to closed with a cube in the way leaves the motor stalled
+    against it at full effort until something gives (overload trip, hot servo). Instead, when
+    the fingers stop moving or the load climbs, the goal is parked GRIPPER_SQUEEZE past where
+    they stopped, so the servo holds the cube with a small, steady force.
+    Returns where the fingers ended up."""
+    position, met = _close_until_resistance(gripper_closed, closed_at=gripper_closed)
+    if position <= gripper_closed + 1.0:
+        scanning.bus.write("Goal_Position", "gripper", gripper_closed)
+        print(f"Gripper closed all the way ({position:.1f}, empty closes at {gripper_closed:.1f}), "
+              "nothing in the way.")
+        return position
+    hold = max(position - GRIPPER_SQUEEZE, gripper_closed)
     scanning.bus.write("Goal_Position", "gripper", hold)
     print(f"Gripper stopped on something at {position:.1f}, holding with goal {hold:.1f} "
           f"(load {read_gripper_load()})")
@@ -237,8 +287,8 @@ def gripper_holds_something():
             print(f"WARNING: couldn't turn the gripper back on ({e}).")
         return False
 
-    held = position > GRIPPER_CLOSED + GRIPPER_HELD_MARGIN
-    print(f"Gripper at {position:.1f} (closed is {GRIPPER_CLOSED:.0f}), load {read_gripper_load()} -> "
+    held = position > gripper_closed + GRIPPER_HELD_MARGIN
+    print(f"Gripper at {position:.1f} (empty closes at {gripper_closed:.1f}), load {read_gripper_load()} -> "
           f"{'something is held' if held else 'empty'}")
     return held
 
