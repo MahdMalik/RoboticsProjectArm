@@ -34,11 +34,14 @@ LOW_Y = 0.5
 # FINAL_Y_MIN..FINAL_Y_MAX, nudged with short fixed moves instead of the continuous drive.
 # (The continuous drive coasts past where it was told to stop by 10-25% of the image height,
 # fine while the wrist can still tilt to make up for it, too much for the last bit.)
-FINAL_Y_MIN = 0.40
-FINAL_Y_MAX = 0.60
+# Tuned on the robot: 60% was clearly too close (4 misses in a row), 54% still a bit too close
+# and the arm does worse there. The live grasps that DID work had the cube at a median of 41%
+# (grasp_data/inference_results.csv). Each 2 cm backup moves the cube ~8% up the image.
+FINAL_Y_MIN = 0.30
+FINAL_Y_MAX = 0.45
 # above this the cube is still far: continuous drive, stopping early enough that the coast
 # lands it around FINAL_Y_MIN instead of past the middle
-FINAL_DRIVE_STOP_Y = 0.25
+FINAL_DRIVE_STOP_Y = 0.15
 FINE_STEP_CM = 2
 MAX_FINE_STEPS = 10
 BACKUP_CM = 3
