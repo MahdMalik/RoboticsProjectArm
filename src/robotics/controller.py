@@ -78,6 +78,9 @@ def main():
     comm = None
     connected = False
     grasped = False
+    # True once the cube has been let go of (delivered, or it fell out on the way back): nothing
+    # left to hold, so the joints are released at the end instead of staying locked
+    released_cube = False
 
     try:
 
@@ -288,8 +291,11 @@ def main():
                     print("\nDONE: cube delivered to the return target.")
                 else:
                     print("\nThe cube fell out somewhere on the way back, nothing to drop.")
-                # grasped stays True on purpose: torque stays on at the end (KEEP_HOLDING), so
-                # the arm stays in its pose instead of going limp and falling
+                released_cube = True
+                # fold back to the base pose before the torque goes off at the end, so the arm
+                # settles from there instead of dropping from the outstretched drop pose
+                print("Moving to the base pose, then releasing the joints.")
+                scanning.move_smooth(BASE_CONFIGURATION)
             else:
                 print("\nAPPROACH FAILED, still holding the cube")
         
@@ -311,7 +317,7 @@ def main():
             comm.Cleanup()
         #disconnect hardware
         if connected:
-            holding = grasped and KEEP_HOLDING
+            holding = grasped and KEEP_HOLDING and not released_cube
             if not holding:
                 # Disable torque. One at a time and never raising: a servo that tripped its
                 # overload protection answers every packet with an error, and that must not
