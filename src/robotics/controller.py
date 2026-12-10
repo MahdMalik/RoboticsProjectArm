@@ -2,9 +2,33 @@
 # controller.py
 # Author: Stephen Belcher
 # ------------------------
+import faulthandler
+import os
+import sys
 import time
 
+# must run before ANY import that pulls in ultralytics / huggingface (`import scanning` loads
+# YOLO), setting them after that is too late. vision/object_detection.py sets them too.
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+# ---- startup timing: find what makes startup slow ----
+# every step prints how long since the program started. If startup is still going after
+# STARTUP_HANG_DUMP_SECONDS, Python prints the stack of every thread (repeating), which shows
+# exactly which line it's stuck on. It's switched off once the Arduino handshake is done.
+STARTUP_HANG_DUMP_SECONDS = 10
+_START = time.perf_counter()
+
+
+def startup_step(message):
+    print(f"[startup {time.perf_counter() - _START:5.1f}s] {message}", flush=True)
+
+
+faulthandler.dump_traceback_later(STARTUP_HANG_DUMP_SECONDS, repeat=True, file=sys.stderr)
+
+startup_step("importing scanning (torch, lerobot, YOLO load + warmup)...")
 import scanning
+startup_step("importing align_robot / approach / grasp_inference...")
 import align_robot
 import approach
 import grasp_inference
@@ -12,6 +36,7 @@ import grasp_inference
 from arduino_comm import ArduinoComm, BAUD_RATE, PORT
 from camera.camera import Camera
 from grasp_policy import GraspPolicy, DEFAULT_MODEL_PATH
+startup_step("imports done")
 
 # how many real grasps (arm went down and closed) to try before giving up. After a miss the
 # arm goes back to the grasp base pose and looks again: cube still in view -> grasp again
@@ -33,7 +58,10 @@ BASE_CONFIGURATION = {
         "elbow_flex": 115.0,
         "wrist_flex": 20.0,
         "wrist_roll": 10.0,
-        "gripper": 20.0,
+        # 50 is fully closed (the fingers touch). Anything lower makes the servo push the
+        # fingers into each other until its overload protection trips ("Overload error!" on
+        # id 6). This used to be 20, which is what crashed the run after a missed grasp.
+        "gripper": grasp_inference.GRIPPER_CLOSED,
         }
 
 
@@ -47,6 +75,7 @@ def main():
     try:
 
         # load the grasp model first so a missing/broken model fails before anything moves
+        startup_step("loading grasp model...")
         policy = GraspPolicy.load(DEFAULT_MODEL_PATH)
         print(f"Loaded grasp model {DEFAULT_MODEL_PATH}")
 
@@ -54,6 +83,7 @@ def main():
         # 1. INITIALIZE HARDWARE
         # ------------------------------------------------
 
+        startup_step("connecting arm servo bus...")
         scanning.bus.connect()
         connected = True
         print("Successfully connected to motor bus.")
@@ -71,8 +101,10 @@ def main():
 
             scanning.bus.write("Torque_Enable", m, 1)
 
+        startup_step("moving arm to base pose...")
         scanning.move_smooth(BASE_CONFIGURATION)
 
+        startup_step("opening camera...")
         camera = Camera()
         print("Camera connected.")
 
@@ -85,11 +117,15 @@ def main():
 
         # one rover connection for the whole run, opening the port reboots the Arduino
         # PORT None = find the Arduino automatically, never picking the arm's servo bus port
+        startup_step("opening Arduino port (the board reboots, about 2 s)...")
         comm = ArduinoComm(BAUD_RATE, PORT, exclude_ports=[scanning.PORT])
+        startup_step("Arduino handshake...")
         if not comm.Handshake():
             print("Error: Arduino did not respond to handshake.")
             return
         print("Arduino connected.")
+        faulthandler.cancel_dump_traceback_later()
+        startup_step("startup done")
         grasp_attempts = 0
         researches = 0
         grasped = False
@@ -224,6 +260,7 @@ def main():
         print("\nProgram interrupted by user.")
 
     finally:
+        faulthandler.cancel_dump_traceback_later()
 
         if camera is not None:
             camera.release()
@@ -234,12 +271,20 @@ def main():
         if connected:
             holding = grasped and KEEP_HOLDING
             if not holding:
-                # Disable torque
+                # Disable torque. One at a time and never raising: a servo that tripped its
+                # overload protection answers every packet with an error, and that must not
+                # stop the others from being turned off (or hide the real error above).
                 for m in scanning.MOTORS:
-                    scanning.bus.write("Torque_Enable", m, 0)
+                    try:
+                        scanning.bus.write("Torque_Enable", m, 0)
+                    except Exception as e:
+                        print(f"WARNING: couldn't turn torque off on {m} ({e}).")
 
             # disconnect() turns torque off by default, which would drop a held cube
-            scanning.bus.disconnect(disable_torque=not holding)
+            try:
+                scanning.bus.disconnect(disable_torque=not holding)
+            except Exception as e:
+                print(f"WARNING: disconnect reported an error ({e}).")
 
             print("Disconnected.")
         print("\nController finished.")
