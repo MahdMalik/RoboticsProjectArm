@@ -47,7 +47,7 @@ startup_step("imports done")
 # again right there, cube gone (knocked away) -> search for it again (scan -> align -> approach).
 # All misses used up -> also search again. The count starts over every time the grasp state is
 # entered, so each fresh approach gets the full number of tries.
-MAX_GRASP_ATTEMPTS = 10
+MAX_GRASP_ATTEMPTS = 5
 # how many times to go back to searching from the grasp state (cube not visible from the grasp
 # pose, or MAX_GRASP_ATTEMPTS misses in a row) before giving up on the whole run
 MAX_RESEARCHES = 3
@@ -81,6 +81,7 @@ def main():
     # True once the cube has been let go of (delivered, or it fell out on the way back): nothing
     # left to hold, so the joints are released at the end instead of staying locked
     released_cube = False
+    trials = [] #Record of trials for data collection
 
     try:
 
@@ -152,155 +153,175 @@ def main():
         # ------------------------------------------------
         # 2. SCANNING / CENTERING
         # ------------------------------------------------
-        while not grasped and not stop:
-            print("\nStarting scanning and centering...")
+        #start loop: scan -> align -> approach -> grasp, repeat until keyboard interrupt
+        while True:
+            while not grasped and not stop:
+                print("\nStarting scanning and centering...")
 
-            centered_pan = scanning.run_algorithm(
-                camera,
-                original_pan,
-                0
-            )
-
-            print("\nSCANNING COMPLETE")
-            print(f"Centered pan angle: {centered_pan:.2f}°")
-
-            scanning.move_smooth({"shoulder_pan": 0.0})
-            print("Shoulder pan returned to 0 degrees.")
-            # ------------------------------------------------
-            # 3. Robot Alignment
-            # ------------------------------------------------
-
-            if abs(centered_pan) >= 1:
-                aligned = align_robot.run_algorithm(camera, centered_pan, comm, 0)
-            else:
-                aligned = True
-            if aligned:
-                print("\nROBOT ALIGNMENT COMPLETE")
-            else:
-                print("\nROBOT ALIGNMENT FAILED")
-                continue
-
-            # ----------------
-            # 4. Approach
-            # ----------------
-            in_range = approach.run_algorithm(camera, comm)
-            if in_range:
-                print("\nAPPROACH SUCCESSFUL")
-            else:
-                print("\nAPPROACH FAILED")
-                continue
-
-            # ----------------
-            # 5. Grasp (retry in place while the cube is still in view)
-            # ----------------
-            # attempt_grasp starts by moving to the grasp base pose and looking for the cube, so
-            # calling it again after a miss IS the "go back to base and check" step: it returns
-            # NO_CUBE without moving toward anything if the cube is no longer visible.
-            # misses are counted per visit to this state, every new approach starts from 0
-            grasp_attempts = 0
-            research = False
-            while True:
-                print(f"\nGRASP (attempts used {grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
-                result = grasp_inference.attempt_grasp(
-                    camera, policy,
-                    step_mode=False,
-                    confirm_descend=CONFIRM_DESCEND,
-                    judge="gripper",
-                    drop_on_success=False,
+                centered_pan = scanning.run_algorithm(
+                    camera,
+                    original_pan,
+                    0
                 )
 
-                if result == grasp_inference.SUCCESS:
-                    grasped = True
-                    # stop everything right away: the rover, and no more searching or grasping
+                print("\nSCANNING COMPLETE")
+                print(f"Centered pan angle: {centered_pan:.2f}°")
+
+                scanning.move_smooth({"shoulder_pan": 0.0})
+                print("Shoulder pan returned to 0 degrees.")
+                # ------------------------------------------------
+                # 3. Robot Alignment
+                # ------------------------------------------------
+
+                if abs(centered_pan) >= 1:
+                    aligned = align_robot.run_algorithm(camera, centered_pan, comm, 0)
+                else:
+                    aligned = True
+                if aligned:
+                    print("\nROBOT ALIGNMENT COMPLETE")
+                else:
+                    print("\nROBOT ALIGNMENT FAILED")
+                    continue
+
+                # ----------------
+                # 4. Approach
+                # ----------------
+                in_range = approach.run_algorithm(camera, comm)
+                if in_range:
+                    print("\nAPPROACH SUCCESSFUL")
+                else:
+                    print("\nAPPROACH FAILED")
+                    continue
+
+                # ----------------
+                # 5. Grasp (retry in place while the cube is still in view)
+                # ----------------
+                # attempt_grasp starts by moving to the grasp base pose and looking for the cube, so
+                # calling it again after a miss IS the "go back to base and check" step: it returns
+                # NO_CUBE without moving toward anything if the cube is no longer visible.
+                # misses are counted per visit to this state, every new approach starts from 0
+                grasp_attempts = 0
+                research = False
+                while True:
+                    print(f"\nGRASP (attempts used {grasp_attempts}/{MAX_GRASP_ATTEMPTS})")
+                    result = grasp_inference.attempt_grasp(
+                        camera, policy,
+                        step_mode=False,
+                        confirm_descend=CONFIRM_DESCEND,
+                        judge="gripper",
+                        drop_on_success=False,
+                    )
+
+                    if result == grasp_inference.SUCCESS:
+                        grasped = True
+                        # stop everything right away: the rover, and no more searching or grasping
+                        comm.Stop()
+                        print("\nGRASP SUCCESSFUL, holding the cube. Stopping everything.")
+                        break
+                    if result == grasp_inference.ABORTED:
+                        print("\nGRASP ABORTED by user, stopping.")
+                        trials.append([ "Aborted", grasp_attempts])
+                        stop = True
+                        break
+                    if result == grasp_inference.NO_CUBE:
+                        print("\nCUBE NOT VISIBLE from the grasp pose.")
+                        research = True
+                        break
+
+                    # FAILED: the gripper closed on nothing
+                    grasp_attempts += 1
+                    print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS} this visit)")
+                    if grasp_attempts >= MAX_GRASP_ATTEMPTS:
+                        print(f"{MAX_GRASP_ATTEMPTS} misses in a row from here.")
+                        trials.append(["Missed", grasp_attempts])
+                        research = True
+                        break
+                    print("Back to the grasp base pose to look for the cube again...")
+
+                # leaving the grasp state to search again (scan -> align -> approach), the next
+                # visit starts with a fresh grasp_attempts count
+                if research:
+                    researches += 1
+                    if researches > MAX_RESEARCHES:
+                        print(f"Giving up after going back to searching {MAX_RESEARCHES} times.")
+                        trials.append(["Lost", grasp_attempts])
+                        stop = True
+                    else:
+                        print(f"Searching for the cube again ({researches}/{MAX_RESEARCHES})")
+
+                if not grasped and not stop:
+                    # back to the scanning pose before searching again
+                    scanning.move_smooth(BASE_CONFIGURATION)
+
+            if grasped:
+                print("\nDONE: cube picked up, stopping.")
+                if KEEP_HOLDING:
+                    print("The arm keeps holding the cube (torque stays on after the program ends). "
+                        "To release it, run a script that turns torque off, or power-cycle the arm.")
+                else:
+                    # turning torque off below lets the arm go limp and drop the cube
+                    print(f"Holding the cube for {HOLD_SECONDS} s, then releasing the arm "
+                        "(torque off, the cube will drop)...")
+                    time.sleep(HOLD_SECONDS)
+
+            #------------------
+            # Return Algorithm
+            # -----------------
+            fetch = True
+            # No matter what, return back
+            if fetch:
+                comm.Right(180)
+                return_pan = scanning.run_algorithm(camera, original_pan, 1)
+                print("\nSCANNING COMPLETE")
+                print(f"Return pan angle: {return_pan:.2f}°")
+                
+                scanning.move_smooth({"shoulder_pan": 0.0})
+
+                if abs(return_pan) >= 1:
+                    return_aligned = align_robot.run_algorithm(camera, return_pan, comm, 1)
+                else:
+                    return_aligned = True
+                if return_aligned:
+                    print("\nROBOT ALIGNMENT COMPLETE")
+                else:
+                    print("\nROBOT ALIGNMENT FAILED")
+                in_return_range = approach.run_algorithm(camera, comm, 1)
+                if in_return_range:
+                    print("\nAPPROACH SUCCESSFUL")
                     comm.Stop()
-                    print("\nGRASP SUCCESSFUL, holding the cube. Stopping everything.")
-                    break
-                if result == grasp_inference.ABORTED:
-                    print("\nGRASP ABORTED by user, stopping.")
-                    stop = True
-                    break
-                if result == grasp_inference.NO_CUBE:
-                    print("\nCUBE NOT VISIBLE from the grasp pose.")
-                    research = True
-                    break
-
-                # FAILED: the gripper closed on nothing
-                grasp_attempts += 1
-                print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS} this visit)")
-                if grasp_attempts >= MAX_GRASP_ATTEMPTS:
-                    print(f"{MAX_GRASP_ATTEMPTS} misses in a row from here.")
-                    research = True
-                    break
-                print("Back to the grasp base pose to look for the cube again...")
-
-            # leaving the grasp state to search again (scan -> align -> approach), the next
-            # visit starts with a fresh grasp_attempts count
-            if research:
-                researches += 1
-                if researches > MAX_RESEARCHES:
-                    print(f"Giving up after going back to searching {MAX_RESEARCHES} times.")
-                    stop = True
+                    # the cube may have slipped out on the way back: squeeze again first (same check
+                    # as after the lift), only drop and call it delivered if it's still there
+                    if grasp_inference.gripper_holds_something():
+                        # same drop as data collection: DROPPING_POSE, then open the gripper
+                        grasp_inference.drop_cube()
+                        print("\nDONE: cube delivered to the return target.")
+                        trials.append(["Delivered", grasp_attempts])
+                    else:
+                        print("\nThe cube fell out somewhere on the way back, nothing to drop.")
+                        trials.append(["Dropped", grasp_attempts])
+                        # wait 3 seconds so the user can pick up the cube before the arm folds back to the base pose and releases torque
+                        time.sleep(3)
+                    released_cube = True
+                    # fold back to the base pose before the torque goes off at the end, so the arm
+                    # settles from there instead of dropping from the outstretched drop pose
+                    #print("Moving to the base pose, then releasing the joints.")
+                    scanning.move_smooth(BASE_CONFIGURATION)
                 else:
-                    print(f"Searching for the cube again ({researches}/{MAX_RESEARCHES})")
-
-            if not grasped and not stop:
-                # back to the scanning pose before searching again
-                scanning.move_smooth(BASE_CONFIGURATION)
-
-        if grasped:
-            print("\nDONE: cube picked up, stopping.")
-            if KEEP_HOLDING:
-                print("The arm keeps holding the cube (torque stays on after the program ends). "
-                      "To release it, run a script that turns torque off, or power-cycle the arm.")
-            else:
-                # turning torque off below lets the arm go limp and drop the cube
-                print(f"Holding the cube for {HOLD_SECONDS} s, then releasing the arm "
-                      "(torque off, the cube will drop)...")
-                time.sleep(HOLD_SECONDS)
-
-        #------------------
-        # Return Algorithm
-        # -----------------
-        fetch = False
-        # only worth driving back with a cube in the gripper
-        if fetch and grasped:
-            comm.Right(180)
-            return_pan = scanning.run_algorithm(camera, original_pan, 1)
-            print("\nSCANNING COMPLETE")
-            print(f"Return pan angle: {return_pan:.2f}°")
-            
-            scanning.move_smooth({"shoulder_pan": 0.0})
-
-            if abs(return_pan) >= 1:
-                return_aligned = align_robot.run_algorithm(camera, return_pan, comm, 1)
-            else:
-                return_aligned = True
-            if return_aligned:
-                print("\nROBOT ALIGNMENT COMPLETE")
-            else:
-                print("\nROBOT ALIGNMENT FAILED")
-            in_return_range = approach.run_algorithm(camera, comm, 1)
-            if in_return_range:
-                print("\nAPPROACH SUCCESSFUL")
-                comm.Stop()
-                # the cube may have slipped out on the way back: squeeze again first (same check
-                # as after the lift), only drop and call it delivered if it's still there
-                if grasp_inference.gripper_holds_something():
-                    # same drop as data collection: DROPPING_POSE, then open the gripper
-                    grasp_inference.drop_cube()
-                    print("\nDONE: cube delivered to the return target.")
-                else:
-                    print("\nThe cube fell out somewhere on the way back, nothing to drop.")
-                released_cube = True
-                # fold back to the base pose before the torque goes off at the end, so the arm
-                # settles from there instead of dropping from the outstretched drop pose
-                print("Moving to the base pose, then releasing the joints.")
-                scanning.move_smooth(BASE_CONFIGURATION)
-            else:
-                print("\nAPPROACH FAILED, still holding the cube")
+                    print("\nAPPROACH FAILED, still holding the cube")
+                    trials.append(["Held", grasp_attempts])
+                comm.Left(180) #turn back around to original orientation
+                #reset all variables for next run
+                grasped = False
+                released_cube = False
+                researches = 0
+                grasp_attempts = 0
         
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
+        #print the trials for data collection
+        print("\nTrials:")
+        for trial in trials:
+            print(f"Result: {trial[0]}, Grasp Attempts: {trial[1]}")
 
     finally:
         faulthandler.cancel_dump_traceback_later()

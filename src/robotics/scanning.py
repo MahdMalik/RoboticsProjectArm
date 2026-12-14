@@ -22,6 +22,7 @@ CAMERA_INDEX = 0
 # Scanning configuration
 WRIST_SCANNING_POSITION = 25.0  # Alpha (degrees)
 WRIST_SCANNING_POSITIONS = [5.0, 25.0, 49.0]  # Alpha (degrees)
+RETURN_WRIST_POSITIONS = [5.0, 25.0, 35.0]  # Alpha (degrees); the last position is lower than the scanning position to avoid collisions with the object when returning to sender
 
 PAN_INCREMENT = 15.0             # Degrees per scanning step
 PAN_MIN_INCREMENT = 1.0
@@ -279,8 +280,10 @@ def scanning(camera, class_id=0):
             next_wrist_pos = wrist_pos + wrist_step
             if not 0 <= next_wrist_pos < len(WRIST_SCANNING_POSITIONS):
                 raise RuntimeError("Invalid wrist scan state: attempted to move beyond a wrist endpoint.")
-
-            next_wrist = WRIST_SCANNING_POSITIONS[next_wrist_pos]
+            if class_id == 0:
+                next_wrist = WRIST_SCANNING_POSITIONS[next_wrist_pos]
+            else:
+                next_wrist = RETURN_WRIST_POSITIONS[next_wrist_pos]
             print(
                 f"Moving wrist position to {next_wrist:.1f}° | "
                 f"Direction: {vertical_direction}"
