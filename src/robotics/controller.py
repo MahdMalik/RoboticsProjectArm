@@ -211,6 +211,7 @@ def main():
                         judge="gripper",
                         drop_on_success=False,
                     )
+                    grasp_attempts += 1
 
                     if result == grasp_inference.SUCCESS:
                         grasped = True
@@ -229,7 +230,6 @@ def main():
                         break
 
                     # FAILED: the gripper closed on nothing
-                    grasp_attempts += 1
                     print(f"\nGRASP FAILED ({grasp_attempts}/{MAX_GRASP_ATTEMPTS} this visit)")
                     if grasp_attempts >= MAX_GRASP_ATTEMPTS:
                         print(f"{MAX_GRASP_ATTEMPTS} misses in a row from here.")
