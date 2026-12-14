@@ -50,7 +50,7 @@ startup_step("imports done")
 MAX_GRASP_ATTEMPTS = 5
 # how many times to go back to searching from the grasp state (cube not visible from the grasp
 # pose, or MAX_GRASP_ATTEMPTS misses in a row) before giving up on the whole run
-MAX_RESEARCHES = 3
+MAX_RESEARCHES = 1
 # True: press p before the arm descends onto the cube (x skips it). False: fully hands-off run
 CONFIRM_DESCEND = False
 # after a successful grasp everything stops (rover stopped, no more searching) and the program
@@ -242,7 +242,7 @@ def main():
                 # visit starts with a fresh grasp_attempts count
                 if research:
                     researches += 1
-                    if researches > MAX_RESEARCHES:
+                    if researches >= MAX_RESEARCHES:
                         print(f"Giving up after going back to searching {MAX_RESEARCHES} times.")
                         trials.append(["Lost", grasp_attempts])
                         stop = True
