@@ -313,8 +313,11 @@ def main():
                 #reset all variables for next run
                 grasped = False
                 released_cube = False
+                stop = False
                 researches = 0
                 grasp_attempts = 0
+                in_range = False
+                centered_pan = 0.0
         
     except KeyboardInterrupt:
         print("\nProgram interrupted by user.")
